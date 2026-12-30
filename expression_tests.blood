@@ -1,0 +1,334 @@
+/// Parser, canonicalizer, ordering, Licensee, and diagnostic tests ported from `EmbarkStudios/spdx`.
+namespace spdx
+
+priv fn assert_parse_reqs(text: str, expected: [str]) {
+    let parsed: Result<Expression, ParseError> = try Expression.parse(text)
+    assert parsed.is_ok()
+    if parsed is .Ok(expr) {
+        let reqs: Vec<ExpressionReq> = expr.requirements()
+        assert reqs.len() == expected.len
+        for i in 0u64..expected.len {
+            assert reqs[i].req.to_str() == expected[i]
+        }
+    }
+}
+
+priv fn assert_parse_err(text: str, start: u64, end: u64, move reason: ParseErrorReason) {
+    let res: Result<Expression, ParseError> = try Expression.parse(text)
+    let want: ParseError = ParseError.new(text.clone(), Span.new(start, end), move reason)
+    assert res == Result.Err(want)
+}
+
+priv fn assert_parse_unexpected(text: str, start: u64, end: u64, move expected: Vec<str>) {
+    assert_parse_err(text, start, end, ParseErrorReason.Unexpected { expected })
+}
+
+test "validation: fails on empty expressions" {
+    assert_parse_err("", 0u64, 0u64, ParseErrorReason.Empty)
+    assert_parse_err(" ", 0u64, 1u64, ParseErrorReason.Empty)
+    assert_parse_err("\n\t\n", 0u64, 3u64, ParseErrorReason.Empty)
+    assert_parse_unexpected("()", 1u64, 2u64, ["<license>", "("])
+    assert_parse_unexpected("( )", 2u64, 3u64, ["<license>", "("])
+    assert_parse_unexpected("(   )", 4u64, 5u64, ["<license>", "("])
+    assert_parse_unexpected("  ( )", 4u64, 5u64, ["<license>", "("])
+    assert_parse_unexpected("AND", 0u64, 3u64, ["<license>", "("])
+}
+
+test "validation: fails on unbalanced parentheses with exact spans" {
+    assert_parse_err("(Apache-2.0", 0u64, 1u64, ParseErrorReason.UnclosedParens)
+    assert_parse_err("BSD-3-Clause-No-Nuclear-License)", 31u64, 32u64, ParseErrorReason.UnopenedParens)
+    assert_parse_err("((BSD-3-Clause-No-Nuclear-License OR MIT)", 0u64, 1u64, ParseErrorReason.UnclosedParens)
+    assert_parse_err("(BSD-3-Clause-No-Nuclear-License OR MIT) AND Glulxe)", 51u64, 52u64, ParseErrorReason.UnopenedParens)
+    assert_parse_err("Glulxe OR MIT) AND BSD-3-Clause-No-Nuclear-License", 13u64, 14u64, ParseErrorReason.UnopenedParens)
+    assert_parse_err("Glulxe OR ( MIT AND BSD-3-Clause-No-Nuclear-License", 10u64, 11u64, ParseErrorReason.UnclosedParens)
+}
+
+test "validation: fails on bad WITH exceptions" {
+    assert_parse_unexpected("Apache-2.0 WITH WITH LLVM-exception OR Apache-2.0", 16u64, 20u64, ["<addition>"])
+    assert_parse_unexpected("Apache-2.0 WITH WITH LLVM-exception", 16u64, 20u64, ["<addition>"])
+    assert_parse_unexpected("(Apache-2.0) WITH LLVM-exception", 13u64, 17u64, ["AND", "OR"])
+    assert_parse_unexpected("Apache-2.0 (WITH LLVM-exception)", 11u64, 12u64, ["AND", "OR", "WITH", ")", "+"])
+    assert_parse_unexpected("(Apache-2.0 WITH) LLVM-exception", 16u64, 17u64, ["<addition>"])
+    assert_parse_unexpected("(Apache-2.0 WITH)+ LLVM-exception", 16u64, 17u64, ["<addition>"])
+    assert_parse_unexpected("Apache-2.0 WITH MIT", 16u64, 19u64, ["<addition>"])
+    assert_parse_unexpected("Apache-2.0 WITH WITH MIT", 16u64, 20u64, ["<addition>"])
+    assert_parse_unexpected("Apache-2.0 AND WITH MIT", 15u64, 19u64, ["<license>", "("])
+    assert_parse_unexpected("Apache-2.0 WITH AND MIT", 16u64, 19u64, ["<addition>"])
+    assert_parse_unexpected("Apache-2.0 WITH", 15u64, 15u64, ["<addition>"])
+}
+
+test "validation: fails on bad plus syntax" {
+    assert_parse_err("LAL-1.2 +", 7u64, 8u64, ParseErrorReason.SeparatedPlus)
+    assert_parse_unexpected("+LAL-1.2", 0u64, 1u64, ["<license>", "("])
+    assert_parse_unexpected("++LAL-1.2", 0u64, 1u64, ["<license>", "("])
+    assert_parse_err("LAL+-1.2", 0u64, 3u64, ParseErrorReason.UnknownTerm)
+    assert_parse_err("LAL-+1.2", 0u64, 4u64, ParseErrorReason.UnknownTerm)
+    assert_parse_err("LAL-1.+2", 0u64, 6u64, ParseErrorReason.UnknownTerm)
+    assert_parse_unexpected("LAL-1.2++", 8u64, 9u64, ["AND", "OR", "WITH", ")"])
+    assert_parse_unexpected("LicenseRef-Nope+", 15u64, 16u64, ["AND", "OR", "WITH", ")"])
+    assert_parse_unexpected("LAL-1.2 AND+", 11u64, 12u64, ["<license>", "("])
+    assert_parse_err("LAL-1.2 OR +", 10u64, 11u64, ParseErrorReason.SeparatedPlus)
+    assert_parse_unexpected("LAL-1.2 WITH+ LLVM-exception", 12u64, 13u64, ["<addition>"])
+    assert_parse_unexpected("LAL-1.2 WITH LLVM-exception+", 27u64, 28u64, ["AND", "OR", ")"])
+    assert_parse_unexpected("LAL-1.2 WITH AdditionRef-myexc+", 30u64, 31u64, ["AND", "OR", ")"])
+}
+
+test "validation: fails on bad operators" {
+    assert_parse_unexpected("MIT-advertising AND", 19u64, 19u64, ["<license>", "("])
+    assert_parse_unexpected("MIT-advertising OR MIT AND", 26u64, 26u64, ["<license>", "("])
+    assert_parse_unexpected("MIT-advertising OR OR MIT", 19u64, 21u64, ["<license>", "("])
+    assert_parse_unexpected("MIT-advertising OR AND MIT", 19u64, 22u64, ["<license>", "("])
+    assert_parse_unexpected("MIT-advertising AND OR MIT", 20u64, 22u64, ["<license>", "("])
+    assert_parse_unexpected("(MIT-advertising AND) MIT", 20u64, 21u64, ["<license>", "("])
+    assert_parse_unexpected("MIT-advertising (AND MIT)", 16u64, 17u64, ["AND", "OR", "WITH", ")", "+"])
+    assert_parse_unexpected("OR MIT-advertising", 0u64, 2u64, ["<license>", "("])
+    assert_parse_unexpected("MIT-advertising WITH AND", 21u64, 24u64, ["<addition>"])
+}
+
+test "validation: strict rejects deprecated licenses, deprecated exceptions, and GNU plus" {
+    assert_parse_err("GPL-2.0", 0u64, 7u64, ParseErrorReason.DeprecatedLicenseId)
+    assert_parse_err("GPL-2.0+", 0u64, 7u64, ParseErrorReason.DeprecatedLicenseId)
+    assert_parse_err("GPL-2.0-only+", 12u64, 13u64, ParseErrorReason.GnuNoPlus)
+    assert_parse_err("Apache-2.0 WITH Nokia-Qt-exception-1.1", 16u64, 38u64, ParseErrorReason.DeprecatedExceptionId)
+
+    // Granular modes
+    let plus_ok: Result<Expression, ParseError> = try Expression.parse_mode("GPL-2.0-only+", ParseMode.allow_postfix_plus_on_gpls())
+    assert plus_ok.is_ok()
+    if plus_ok is .Ok(e) {
+        assert e.canonical() == "GPL-2.0-or-later"
+    }
+
+    let plus_dup: Result<Expression, ParseError> = try Expression.parse_mode("GPL-2.0-or-later+", ParseMode.lax())
+    assert plus_dup == Result.Err(ParseError.new(
+        "GPL-2.0-or-later+",
+        Span.new(16u64, 17u64),
+        ParseErrorReason.GnuPlusWithSuffix,
+    ))
+
+    let imp_ok: Result<Expression, ParseError> = try Expression.parse_mode("apache2 OR mit", ParseMode.allow_imprecise_licenses())
+    assert imp_ok.is_ok()
+    if imp_ok is .Ok(e) {
+        assert e.canonical() == "Apache-2.0 OR MIT"
+    }
+    // Slash still rejected in ALLOW_IMPRECISE_LICENSES (unlike LAX)
+    let slash_err: Result<Expression, ParseError> = try Expression.parse_mode("MIT/Apache-2.0", ParseMode.allow_imprecise_licenses())
+    assert slash_err is .Err(ParseError { reason: .InvalidCharacters, .. })
+}
+
+test "validation: valid single, canonical, exceptions, parens, plus, and complex expressions" {
+    assert_parse_reqs("MIT", ["MIT"])
+    assert_parse_reqs("Apache-2.0", ["Apache-2.0"])
+    assert_parse_reqs("Apache-2.0 OR MIT", ["Apache-2.0", "MIT"])
+    assert_parse_reqs("(Apache-2.0 OR MIT)", ["Apache-2.0", "MIT"])
+    assert_parse_reqs("Apache-2.0 WITH LLVM-exception", ["Apache-2.0 WITH LLVM-exception"])
+    assert_parse_reqs("MPL-2.0 WITH AdditionRef-Embark-Exception", ["MPL-2.0 WITH AdditionRef-Embark-Exception"])
+    assert_parse_reqs("MIT WITH DocumentRef-Embark:AdditionRef-Embark-Exception", ["MIT WITH DocumentRef-Embark:AdditionRef-Embark-Exception"])
+    assert_parse_reqs("(Apache-2.0 WITH LLVM-exception OR Apache-2.0) AND MIT", [
+        "Apache-2.0 WITH LLVM-exception",
+        "Apache-2.0",
+        "MIT",
+    ])
+    assert_parse_reqs("(MIT AND (BitTorrent-1.1+ OR BSD-3-Clause))", [
+        "MIT",
+        "BitTorrent-1.1+",
+        "BSD-3-Clause",
+    ])
+    assert_parse_reqs("((Apache-2.0 WITH LLVM-exception) OR Apache-2.0) AND OpenSSL OR MIT", [
+        "Apache-2.0 WITH LLVM-exception",
+        "Apache-2.0",
+        "OpenSSL",
+        "MIT",
+    ])
+    assert_parse_reqs("Apache-2.0 WITH LLVM-exception OR Apache-2.0 AND (OpenSSL OR MIT)", [
+        "Apache-2.0 WITH LLVM-exception",
+        "Apache-2.0",
+        "OpenSSL",
+        "MIT",
+    ])
+    assert_parse_reqs("Apache-2.0 WITH LLVM-exception OR (Apache-2.0 AND OpenSSL) OR MIT", [
+        "Apache-2.0 WITH LLVM-exception",
+        "Apache-2.0",
+        "OpenSSL",
+        "MIT",
+    ])
+    assert_parse_reqs("((((Apache-2.0 WITH LLVM-exception) OR (Apache-2.0)) AND (OpenSSL)) OR (MIT))", [
+        "Apache-2.0 WITH LLVM-exception",
+        "Apache-2.0",
+        "OpenSSL",
+        "MIT",
+    ])
+}
+
+test "validation: canonicalize matches EmbarkStudios/spdx vectors" {
+    assert Expression.canonicalize("Apache-2.0 OR MIT")? == .None
+    assert Expression.canonicalize("Apache-2.0/MIT")? == .Some("Apache-2.0 OR MIT")
+    assert Expression.canonicalize("MIT and GPL-3.0+")? == .Some("MIT AND GPL-3.0-or-later")
+    assert Expression.canonicalize("GPL-2.0 and mit")? == .Some("GPL-2.0-only AND MIT")
+    assert Expression.canonicalize("simplified bsd license or gpl-2.0+")? == .Some("BSD-2-Clause OR GPL-2.0-or-later")
+    assert Expression.canonicalize("apache with LLVM-exception/mpl")? == .Some("Apache-2.0 WITH LLVM-exception OR MPL-2.0")
+    assert Expression.canonicalize("simplified bsd license or gpl-3.0+")? == .Some("BSD-2-Clause OR GPL-3.0-or-later")
+    assert Expression.canonicalize("apache with LLVM-exception/gpl-2.0")? == .Some("Apache-2.0 WITH LLVM-exception OR GPL-2.0-only")
+    assert Expression.canonicalize("apache with LLVM-exception / gpl-3.0 or mit")? == .Some("Apache-2.0 WITH LLVM-exception OR GPL-3.0-only OR MIT")
+    assert Expression.canonicalize("apache with LLVM-exception/gpl-3.0+ and gplv2")? == .Some("Apache-2.0 WITH LLVM-exception OR GPL-3.0-or-later AND GPL-2.0-only")
+}
+
+test "expression: AST canonical printer strips redundant parens and preserves precedence" {
+    let e1: Expression = Expression.parse("(MIT OR (Apache-2.0))")?
+    assert e1.canonical() == "MIT OR Apache-2.0"
+    assert e1 == Expression.parse("MIT OR Apache-2.0")?
+    assert e1.to_rpn_str() == "MIT Apache-2.0 OR"
+
+    let e2: Expression = Expression.parse("((((Apache-2.0 WITH LLVM-exception) OR (Apache-2.0)) AND (OpenSSL)) OR (MIT))")?
+    assert e2.canonical() == "(Apache-2.0 WITH LLVM-exception OR Apache-2.0) AND OpenSSL OR MIT"
+    assert Expression.parse(e2.canonical())? == e2
+
+    let e3: Expression = Expression.parse("Apache-2.0 WITH LLVM-exception OR Apache-2.0 AND (OpenSSL OR MIT)")?
+    assert e3.canonical() == "Apache-2.0 WITH LLVM-exception OR Apache-2.0 AND (OpenSSL OR MIT)"
+    assert Expression.parse(e3.canonical())? == e3
+
+    let e4: Expression = Expression.parse("MIT OR Apache-2.0 AND BSD-2-Clause")?
+    assert e4.canonical() == "MIT OR Apache-2.0 AND BSD-2-Clause"
+    assert e4.to_rpn_str() == "MIT Apache-2.0 BSD-2-Clause AND OR"
+}
+
+test "expression: semantic equality ignores parens and original formatting" {
+    let normal: Expression = Expression.parse("MIT OR Apache-2.0")?
+    let extra_parens: Expression = Expression.parse("(MIT OR (Apache-2.0))")?
+    let llvm_exc: Expression = Expression.parse("MIT OR Apache-2.0 WITH LLVM-exception")?
+
+    assert normal == normal
+    assert extra_parens == extra_parens
+    assert llvm_exc == llvm_exc
+    assert normal == extra_parens
+    assert normal != llvm_exc
+    assert normal.as_str() == "MIT OR Apache-2.0"
+    assert normal.to_str() == "MIT OR Apache-2.0"
+    assert "${normal}" == "MIT OR Apache-2.0"
+}
+
+test "types: GNU or_later display and canonical LicenseItem/LicenseReq ordering" {
+    let .Some(gpl3) = license_id("GPL-3.0") else { assert false; return }
+    let .Some(gpl3_later) = license_id("GPL-3.0-or-later") else { assert false; return }
+    let .Some(apache) = license_id("Apache-2.0") else { assert false; return }
+    let .Some(mit) = license_id("MIT") else { assert false; return }
+
+    let gpl_or_later = LicenseItem.Spdx { id: gpl3, or_later: true }
+    let gpl_or_later_in_id = LicenseItem.Spdx { id: gpl3_later, or_later: true }
+    let gpl_parsed: Expression = Expression.parse("GPL-3.0-or-later")?
+    let non_gnu_or_later = LicenseItem.Spdx { id: apache, or_later: true }
+
+    assert gpl_or_later.to_str() == "GPL-3.0-or-later"
+    assert gpl_parsed.to_str() == "GPL-3.0-or-later"
+    assert gpl_or_later_in_id.to_str() == "GPL-3.0-or-later"
+    assert non_gnu_or_later.to_str() == "Apache-2.0+"
+
+    let items: Vec<LicenseItem> = [
+        LicenseItem.Spdx { id: apache, or_later: false },
+        LicenseItem.Spdx { id: mit, or_later: false },
+        LicenseItem.Spdx { id: mit, or_later: true },
+        LicenseItem.Other { lic_ref: LicenseRef { doc_ref: .None, lic_ref: "custom" } },
+        LicenseItem.Other { lic_ref: LicenseRef { doc_ref: .Some("document"), lic_ref: "custom" } },
+    ]
+    assert std.Ord.cmp(items[1u64], items[2u64]) is Ordering.Less
+    assert items[1u64] != items[2u64]
+
+    // Strict total order axioms across all pairs & triples
+    for i in 0u64..items.len() {
+        for j in 0u64..items.len() {
+            let cmp_ij: Ordering = std.Ord.cmp(items[i], items[j])
+            let cmp_ji: Ordering = std.Ord.cmp(items[j], items[i])
+            assert (items[i] == items[j]) == (cmp_ij is Ordering.Equal)
+            assert cmp_ij == cmp_ji.reverse()
+            assert (i < j) == (cmp_ij is Ordering.Less)
+        }
+    }
+}
+
+test "licensee: parse, ordering, and trailing token rejection" {
+    let l1: Licensee = Licensee.parse("MIT")?
+    let l2: Licensee = Licensee.parse("Apache-2.0 WITH LLVM-exception")?
+    let l3: Licensee = Licensee.parse("LicenseRef-My-Custom-License")?
+    let l4: Licensee = Licensee.parse("DocumentRef-mydoc:LicenseRef-My-License")?
+    let l5: Licensee = Licensee.parse("MIT WITH AdditionRef-My-Exception")?
+    let l6: Licensee = Licensee.parse("MIT WITH DocumentRef-mydoc:AdditionRef-My-Exception")?
+    assert l1.to_str() == "MIT"
+    assert l2.to_str() == "Apache-2.0 WITH LLVM-exception"
+    assert l3.to_str() == "LicenseRef-My-Custom-License"
+    assert l4.to_str() == "DocumentRef-mydoc:LicenseRef-My-License"
+    assert l5.to_str() == "MIT WITH AdditionRef-My-Exception"
+    assert l6.to_str() == "MIT WITH DocumentRef-mydoc:AdditionRef-My-Exception"
+
+    // Licensee rejects `+`
+    let plus_err: Result<Licensee, ParseError> = try Licensee.parse("Apache-2.0+")
+    assert plus_err.is_err()
+
+    // Trailing token rejection (exact spans from EmbarkStudios/spdx/src/licensee.rs)
+    let t1: Result<Licensee, ParseError> = try Licensee.parse_mode("Apache-2.0 WITH LLVM-exception some nonsense", ParseMode.lax())
+    assert t1 == Result.Err(ParseError.new(
+        "Apache-2.0 WITH LLVM-exception some nonsense",
+        Span.new(31u64, 44u64),
+        ParseErrorReason.Unexpected { expected: ["EOF", "whitespace"] },
+    ))
+    let t2: Result<Licensee, ParseError> = try Licensee.parse_mode("Apache-2.0 WITH LLVM-exception OR BSD-2-Clause", ParseMode.lax())
+    assert t2 == Result.Err(ParseError.new(
+        "Apache-2.0 WITH LLVM-exception OR BSD-2-Clause",
+        Span.new(31u64, 46u64),
+        ParseErrorReason.Unexpected { expected: ["EOF", "whitespace"] },
+    ))
+    let t3: Result<Licensee, ParseError> = try Licensee.parse_mode("BSD-2-Clause WITH LLVM-exception AND mit", ParseMode.lax())
+    assert t3 == Result.Err(ParseError.new(
+        "BSD-2-Clause WITH LLVM-exception AND mit",
+        Span.new(33u64, 40u64),
+        ParseErrorReason.Unexpected { expected: ["EOF", "whitespace"] },
+    ))
+
+    // Licensee.eq_req ignores or_later
+    let mpl_lic: Licensee = Licensee.parse("MPL-2.0")?
+    let .Some(mpl_id) = license_id("MPL-2.0") else { assert false; return }
+    let mpl_req: LicenseReq = LicenseReq.from_id_or_later(mpl_id, true)
+    assert mpl_lic.eq_req(mpl_req)
+    assert mpl_lic.as_req() != mpl_req
+}
+
+test "error formatting: caret diagnostics and MinimizeError messages" {
+    let err1: ParseError = ParseError.new("(Apache-2.0", Span.new(0u64, 1u64), ParseErrorReason.UnclosedParens)
+    assert err1.format() == "(Apache-2.0\n- unclosed parens"
+    assert err1.span_tuple() == (0u64, 1u64)
+
+    let err2: ParseError = ParseError.new("MIT)", Span.new(3u64, 4u64), ParseErrorReason.UnopenedParens)
+    assert err2.format() == "MIT)\n   ^ unopened parens"
+
+    let err3: ParseError = ParseError.new("MIT OR NOPE", Span.new(7u64, 11u64), ParseErrorReason.UnknownTerm)
+    assert err3.format() == "MIT OR NOPE\n       ^^^^ unknown term"
+
+    let err4: ParseError = ParseError.new("Apache-2.0 WITH", Span.new(15u64, 15u64), ParseErrorReason.Unexpected { expected: ["<addition>"] })
+    assert err4.format() == "Apache-2.0 WITH\n                expected a `<addition>` here"
+
+    let err5: ParseError = ParseError.new("()", Span.new(1u64, 2u64), ParseErrorReason.Unexpected { expected: ["<license>", "("] })
+    assert err5.format() == "()\n ^ expected one of `<license>`, `(` here"
+
+    assert MinimizeError.TooManyRequirements { count: 65u64 }.format().contains("65")
+    assert MinimizeError.RequirementsUnmet.format().contains("not satisfied")
+
+    // Verify descriptions of every ParseErrorReason variant
+    assert ParseErrorReason.UnknownLicense.description() == "unknown license id"
+    assert ParseErrorReason.UnknownException.description() == "unknown exception id"
+    assert ParseErrorReason.InvalidCharacters.description() == "invalid character(s)"
+    assert ParseErrorReason.UnclosedParens.description() == "unclosed parens"
+    assert ParseErrorReason.UnopenedParens.description() == "unopened parens"
+    assert ParseErrorReason.Empty.description() == "empty expression"
+    assert ParseErrorReason.SeparatedPlus.description().contains("whitespace")
+    assert ParseErrorReason.UnknownTerm.description() == "unknown term"
+    assert ParseErrorReason.GnuNoPlus.description().contains("GNU")
+    assert ParseErrorReason.GnuPlusWithSuffix.description().contains("-or-later")
+    assert ParseErrorReason.DeprecatedLicenseId.description().contains("deprecated")
+    assert ParseErrorReason.DeprecatedExceptionId.description().contains("deprecated")
+    assert ParseErrorReason.MissingRightOperand.description().contains("operand")
+    assert ParseErrorReason.ExpectedWith.description().contains("WITH")
+    assert ParseErrorReason.InvalidLicenseRef.description().contains("LicenseRef")
+    assert ParseErrorReason.Unexpected { expected: [] }.format().contains("not expected")
+
+    // Canonicalize with DocumentRef/LicenseRef/AdditionRef and non-GNU `+`
+    let ref_expr: str = "DocumentRef-doc:LicenseRef-foo with DocumentRef-doc:AdditionRef-bar / apache-2.0+"
+    assert Expression.canonicalize(ref_expr)? == .Some("DocumentRef-doc:LicenseRef-foo WITH DocumentRef-doc:AdditionRef-bar OR Apache-2.0+")
+}

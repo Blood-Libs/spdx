@@ -1,0 +1,196 @@
+/// Diagnostic error types and source spans for SPDX parsing and policy minimization.
+namespace spdx
+
+/// Half-open byte span `[start, end)` within an SPDX expression string.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct Span {
+    /// Inclusive start byte offset.
+    pub start: u64
+    /// Exclusive end byte offset.
+    pub end: u64
+}
+
+/// Construct a byte span `[start, end)`.
+@inline
+pub fn Span.new(start: u64, end: u64) -> Span {
+    Span { start, end }
+}
+
+/// Byte length covered by `s` (`0` if `end <= start`).
+@inline
+pub fn Span.len(s: Span) -> u64 {
+    if s.end > s.start { s.end - s.start } else { 0u64 }
+}
+
+/// Whether `s` covers zero bytes.
+@inline
+pub fn Span.is_empty(s: Span) -> bool {
+    s.end <= s.start
+}
+
+/// Convert `s` to a `(start, end)` tuple.
+@inline
+pub fn Span.to_tuple(s: Span) -> (u64, u64) {
+    (s.start, s.end)
+}
+
+/// Specific reason why parsing an SPDX expression or licensee failed.
+@derive(Eq, Show)
+pub enum ParseErrorReason {
+    /// The specified license short-identifier was not found in the SPDX list.
+    UnknownLicense
+    /// The specified exception short-identifier was not found in the SPDX list.
+    UnknownException
+    /// Characters invalid in an SPDX license expression were encountered.
+    InvalidCharacters
+    /// An opening parenthesis `(` had no matching closing parenthesis `)`.
+    UnclosedParens
+    /// A closing parenthesis `)` had no matching opening parenthesis `(`.
+    UnopenedParens
+    /// The expression contains no valid license terms.
+    Empty
+    /// Encountered a token that did not match any expected grammar production.
+    Unexpected { pub expected: Vec<str> }
+    /// A `+` operator was preceded by whitespace, which violates the SPDX specification.
+    SeparatedPlus
+    /// A term was neither a license id, exception id, document/license/addition ref, nor operator.
+    UnknownTerm
+    /// A GNU license was followed by `+` when `allow_postfix_plus_on_gpl` is disabled.
+    GnuNoPlus
+    /// A GNU license ending in `-only` or `-or-later` was followed by `+`.
+    GnuPlusWithSuffix
+    /// A deprecated SPDX license identifier was used in strict mode.
+    DeprecatedLicenseId
+    /// A deprecated SPDX exception identifier was used in strict mode.
+    DeprecatedExceptionId
+    /// A binary operator (`AND`, `OR`, or `WITH`) was missing its right-hand operand.
+    MissingRightOperand
+    /// Expected the `WITH` operator before an exception or addition reference.
+    ExpectedWith
+    /// A `LicenseRef-`, `AdditionRef-`, or `DocumentRef-` identifier was empty or malformed.
+    InvalidLicenseRef
+}
+
+/// Concise human-readable description of a `ParseErrorReason`.
+pub fn ParseErrorReason.description(r: ParseErrorReason) -> str {
+    match r {
+        .UnknownLicense => "unknown license id",
+        .UnknownException => "unknown exception id",
+        .InvalidCharacters => "invalid character(s)",
+        .UnclosedParens => "unclosed parens",
+        .UnopenedParens => "unopened parens",
+        .Empty => "empty expression",
+        .Unexpected { .. } => "unexpected term",
+        .SeparatedPlus => "`+` must not follow whitespace",
+        .UnknownTerm => "unknown term",
+        .GnuNoPlus => "a GNU license was followed by a `+`",
+        .GnuPlusWithSuffix => "a GNU license was followed by a `+` even though it ended in `-only` or `-or-later`",
+        .DeprecatedLicenseId => "a deprecated license identifier was used",
+        .DeprecatedExceptionId => "a deprecated exception identifier was used",
+        .MissingRightOperand => "missing right-hand operand",
+        .ExpectedWith => "expected `WITH` before exception or addition",
+        .InvalidLicenseRef => "invalid DocumentRef/LicenseRef/AdditionRef identifier",
+    }
+}
+
+/// Format a `ParseErrorReason` into a detailed message (expanding `Unexpected` choices).
+pub fn ParseErrorReason.format(r: ParseErrorReason) -> str {
+    match r {
+        .Unexpected { expected } => {
+            if expected.len() > 1u64 {
+                let out: str = "expected one of "
+                for i in 0u64..expected.len() {
+                    if i > 0u64 {
+                        out.push(", ")
+                    }
+                    out.push("`")
+                    out.push(expected[i])
+                    out.push("`")
+                }
+                out.push(" here")
+                out
+            } else if expected.is_empty() {
+                "the term was not expected here"
+            } else {
+                let out: str = "expected a `"
+                out.push(expected[0u64])
+                out.push("` here")
+                out
+            }
+        }
+        _ => r.description(),
+    }
+}
+
+/// Structured error returned when lexing or parsing an SPDX expression or licensee fails.
+@derive(Eq, Show)
+pub struct ParseError {
+    /// Original input string being parsed.
+    pub original: str
+    /// Byte span in `original` where the error occurred.
+    pub span: Span
+    /// Specific diagnostic reason.
+    pub reason: ParseErrorReason
+}
+
+/// Construct a `ParseError`.
+pub fn ParseError.new(move original: str, span: Span, move reason: ParseErrorReason) -> ParseError {
+    ParseError { original, span, reason }
+}
+
+/// Return the error byte span as `(start, end)`.
+@inline
+pub fn ParseError.span_tuple(e: ParseError) -> (u64, u64) {
+    e.span.to_tuple()
+}
+
+/// Concise reason description for `e`.
+pub fn ParseError.description(e: ParseError) -> str {
+    e.reason.description()
+}
+
+/// Format `e` as a two-line caret diagnostic matching `EmbarkStudios/spdx`.
+pub fn ParseError.format(e: ParseError) -> str {
+    let out: str = std.text.with_capacity(e.original.len() + e.span.end + 48u64)
+    out.push(e.original)
+    out.push("\n")
+    for _ in 0u64..e.span.start {
+        out.push(" ")
+    }
+    match e.reason {
+        .UnclosedParens => {
+            out.push("- ")
+            out.push(e.reason.format())
+        }
+        .UnopenedParens => {
+            out.push("^ ")
+            out.push(e.reason.format())
+        }
+        _ => {
+            let carets: u64 = e.span.len()
+            for _ in 0u64..carets {
+                out.push("^")
+            }
+            out.push(" ")
+            out.push(e.reason.format())
+        }
+    }
+    out
+}
+
+/// Errors returned by `Expression.minimized_requirements`.
+@derive(Copy, Eq, Show)
+pub enum MinimizeError {
+    /// More than 64 unique accepted licensees satisfied requirements in the expression.
+    TooManyRequirements { pub count: u64 }
+    /// The provided list of accepted licensees did not satisfy the expression.
+    RequirementsUnmet
+}
+
+/// Format a `MinimizeError` as a human-readable diagnostic message.
+pub fn MinimizeError.format(e: MinimizeError) -> str {
+    match e {
+        .TooManyRequirements { count } => "the license expression required ${count} licensees which exceeds the limit of 64",
+        .RequirementsUnmet => "the expression was not satisfied by the provided list of licensees",
+    }
+}

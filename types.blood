@@ -1,0 +1,695 @@
+/// Core SPDX requirement and licensee types (`LicenseRef`, `LicenseItem`, `AdditionRef`, `AdditionItem`, `LicenseReq`, `Licensee`).
+namespace spdx
+
+/// External document and local license reference (`LicenseRef-<id>` or `DocumentRef-<doc>:LicenseRef-<id>`).
+@derive(Eq, Hash)
+pub struct LicenseRef {
+    /// Optional external SPDX document identifier (without the `DocumentRef-` prefix).
+    pub doc_ref: Option<str>
+    /// Local license reference identifier (without the `LicenseRef-` prefix).
+    pub lic_ref: str
+}
+
+/// Format a `LicenseRef` into its canonical SPDX string form.
+pub fn LicenseRef.to_str(r: LicenseRef) -> str {
+    match r.doc_ref {
+        .Some(d) => {
+            let out: str = std.text.with_capacity(24u64 + d.len() + r.lic_ref.len())
+            out.push("DocumentRef-")
+            out.push(d)
+            out.push(":LicenseRef-")
+            out.push(r.lic_ref)
+            out
+        }
+        .None => {
+            let out: str = std.text.with_capacity(11u64 + r.lic_ref.len())
+            out.push("LicenseRef-")
+            out.push(r.lic_ref)
+            out
+        }
+    }
+}
+
+impl std.Show for LicenseRef {
+    fn show(r: Self, mut s: str) {
+        s.push(r.to_str())
+    }
+}
+
+impl std.Ord for LicenseRef {
+    fn cmp(a: Self, b: Self) -> Ordering {
+        let dc: Ordering = cmp_opt_str(a.doc_ref, b.doc_ref)
+        dc.then(cmp_bytes_exact(a.lic_ref, b.lic_ref))
+    }
+
+    @inline
+    fn unordered(v: Self) -> bool {
+        let _ = v
+        false
+    }
+}
+
+/// Compare two `Option<str>` values (`None < Some`, then lexicographical byte order).
+@inline
+priv fn cmp_opt_str(a: Option<str>, b: Option<str>) -> Ordering {
+    match a {
+        .None => match b {
+            .None => Ordering.Equal,
+            .Some(_) => Ordering.Less,
+        },
+        .Some(sa) => match b {
+            .None => Ordering.Greater,
+            .Some(sb) => cmp_bytes_exact(sa, sb),
+        },
+    }
+}
+
+/// A single license term in an SPDX expression: either an official SPDX `LicenseId` or a `LicenseRef`.
+pub enum LicenseItem {
+    /// Recognized SPDX license identifier with optional `+` (`or_later`) modifier.
+    Spdx {
+        /// SPDX license identifier.
+        pub id: LicenseId
+        /// Whether the `+` ("or any later version") operator was applied.
+        pub or_later: bool
+    }
+    /// Arbitrary custom `LicenseRef-...` (with optional `DocumentRef-...`).
+    Other {
+        /// Custom license reference.
+        pub lic_ref: LicenseRef
+    }
+}
+
+/// Return the official `LicenseId` if `item` is `.Spdx`, or `.None` for custom `LicenseRef`s.
+@inline
+pub fn LicenseItem.id(item: LicenseItem) -> Option<LicenseId> {
+    match item {
+        .Spdx { id, .. } => .Some(id),
+        .Other { .. } => .None,
+    }
+}
+
+/// Return `true` if `item` grants later versions via `+` or a GNU `-or-later` suffix.
+@inline
+pub fn LicenseItem.is_or_later(item: LicenseItem) -> bool {
+    match item {
+        .Spdx { id, or_later } => {
+            if or_later { return true }
+            id.is_gnu() && bytes_ends_with(LICENSE_NAMES[id.idx.to_u64()], "-or-later")
+        }
+        .Other { .. } => false,
+    }
+}
+
+/// Format a `LicenseItem` into its canonical SPDX string representation.
+pub fn LicenseItem.to_str(item: LicenseItem) -> str {
+    match item {
+        .Spdx { id, or_later } => {
+            let name: view str = LICENSE_NAMES[id.idx.to_u64()]
+            if or_later {
+                if id.is_gnu() && id.is_deprecated() {
+                    let out: str = std.text.with_capacity(name.len() + 9u64)
+                    out.push(name)
+                    out.push("-or-later")
+                    out
+                } else if !id.is_gnu() {
+                    let out: str = std.text.with_capacity(name.len() + 1u64)
+                    out.push(name)
+                    out.push("+")
+                    out
+                } else {
+                    id.name()
+                }
+            } else {
+                id.name()
+            }
+        }
+        .Other { lic_ref } => lic_ref.to_str(),
+    }
+}
+
+impl std.Ord for LicenseItem {
+    fn cmp(a: Self, b: Self) -> Ordering {
+        match a {
+            .Spdx { id: id_a, or_later: ol_a } => match b {
+                .Spdx { id: id_b, or_later: ol_b } => {
+                    std.Ord.cmp(id_a, id_b).then(cmp_bool(ol_a, ol_b))
+                }
+                .Other { .. } => Ordering.Less,
+            },
+            .Other { lic_ref: ref_a } => match b {
+                .Spdx { .. } => Ordering.Greater,
+                .Other { lic_ref: ref_b } => std.Ord.cmp(ref_a, ref_b),
+            },
+        }
+    }
+
+    @inline
+    fn unordered(v: Self) -> bool {
+        let _ = v
+        false
+    }
+}
+
+impl std.Eq for LicenseItem {
+    @inline
+    fn eq(a: Self, b: Self) -> bool {
+        std.Ord.cmp(a, b) is Ordering.Equal
+    }
+}
+
+impl std.Show for LicenseItem {
+    fn show(item: Self, mut s: str) {
+        s.push(item.to_str())
+    }
+}
+
+/// Compare two booleans (`false < true`).
+@inline
+priv fn cmp_bool(a: bool, b: bool) -> Ordering {
+    if a == b {
+        Ordering.Equal
+    } else if !a {
+        Ordering.Less
+    } else {
+        Ordering.Greater
+    }
+}
+
+/// External document and local addition reference (`AdditionRef-<id>` or `DocumentRef-<doc>:AdditionRef-<id>`).
+@derive(Eq, Hash)
+pub struct AdditionRef {
+    /// Optional external SPDX document identifier (without the `DocumentRef-` prefix).
+    pub doc_ref: Option<str>
+    /// Local addition reference identifier (without the `AdditionRef-` prefix).
+    pub add_ref: str
+}
+
+/// Format an `AdditionRef` into its canonical SPDX string form.
+pub fn AdditionRef.to_str(r: AdditionRef) -> str {
+    match r.doc_ref {
+        .Some(d) => {
+            let out: str = std.text.with_capacity(25u64 + d.len() + r.add_ref.len())
+            out.push("DocumentRef-")
+            out.push(d)
+            out.push(":AdditionRef-")
+            out.push(r.add_ref)
+            out
+        }
+        .None => {
+            let out: str = std.text.with_capacity(12u64 + r.add_ref.len())
+            out.push("AdditionRef-")
+            out.push(r.add_ref)
+            out
+        }
+    }
+}
+
+impl std.Show for AdditionRef {
+    fn show(r: Self, mut s: str) {
+        s.push(r.to_str())
+    }
+}
+
+impl std.Ord for AdditionRef {
+    fn cmp(a: Self, b: Self) -> Ordering {
+        let dc: Ordering = cmp_opt_str(a.doc_ref, b.doc_ref)
+        dc.then(cmp_bytes_exact(a.add_ref, b.add_ref))
+    }
+
+    @inline
+    fn unordered(v: Self) -> bool {
+        let _ = v
+        false
+    }
+}
+
+/// A single addition term following `WITH`: either an official SPDX `ExceptionId` or an `AdditionRef`.
+pub enum AdditionItem {
+    /// Recognized SPDX license exception identifier.
+    Spdx {
+        /// SPDX exception identifier.
+        pub id: ExceptionId
+    }
+    /// Arbitrary custom `AdditionRef-...` (with optional `DocumentRef-...`).
+    Other {
+        /// Custom addition reference.
+        pub add_ref: AdditionRef
+    }
+}
+
+/// Return the official `ExceptionId` if `item` is `.Spdx`, or `.None` for custom `AdditionRef`s.
+@inline
+pub fn AdditionItem.id(item: AdditionItem) -> Option<ExceptionId> {
+    match item {
+        .Spdx { id } => .Some(id),
+        .Other { .. } => .None,
+    }
+}
+
+/// Format an `AdditionItem` into its canonical SPDX string representation.
+pub fn AdditionItem.to_str(item: AdditionItem) -> str {
+    match item {
+        .Spdx { id } => id.name(),
+        .Other { add_ref } => add_ref.to_str(),
+    }
+}
+
+impl std.Ord for AdditionItem {
+    fn cmp(a: Self, b: Self) -> Ordering {
+        match a {
+            .Spdx { id: id_a } => match b {
+                .Spdx { id: id_b } => std.Ord.cmp(id_a, id_b),
+                .Other { .. } => Ordering.Less,
+            },
+            .Other { add_ref: ref_a } => match b {
+                .Spdx { .. } => Ordering.Greater,
+                .Other { add_ref: ref_b } => std.Ord.cmp(ref_a, ref_b),
+            },
+        }
+    }
+
+    @inline
+    fn unordered(v: Self) -> bool {
+        let _ = v
+        false
+    }
+}
+
+impl std.Eq for AdditionItem {
+    @inline
+    fn eq(a: Self, b: Self) -> bool {
+        std.Ord.cmp(a, b) is Ordering.Equal
+    }
+}
+
+impl std.Show for AdditionItem {
+    fn show(item: Self, mut s: str) {
+        s.push(item.to_str())
+    }
+}
+
+/// Compare two `Option<AdditionItem>` values (`None < Some`, then canonical `Ord`).
+@inline
+priv fn cmp_opt_addition(a: Option<AdditionItem>, b: Option<AdditionItem>) -> Ordering {
+    match a {
+        .None => match b {
+            .None => Ordering.Equal,
+            .Some(_) => Ordering.Less,
+        },
+        .Some(aa) => match b {
+            .None => Ordering.Greater,
+            .Some(bb) => std.Ord.cmp(aa, bb),
+        },
+    }
+}
+
+/// A single license requirement: a `LicenseItem` paired with an optional `WITH` addition/exception.
+pub struct LicenseReq {
+    /// The license term.
+    pub license: LicenseItem
+    /// Optional exception or addition following `WITH`.
+    pub addition: Option<AdditionItem>
+}
+
+/// Construct a `LicenseReq` from a bare `LicenseId` (`or_later: false`, `addition: .None`).
+@inline
+pub fn LicenseReq.from_id(id: LicenseId) -> LicenseReq {
+    LicenseReq {
+        license: LicenseItem.Spdx { id, or_later: false },
+        addition: .None,
+    }
+}
+
+/// Construct a `LicenseReq` from a `LicenseId` and explicit `or_later` flag.
+@inline
+pub fn LicenseReq.from_id_or_later(id: LicenseId, or_later: bool) -> LicenseReq {
+    LicenseReq {
+        license: LicenseItem.Spdx { id, or_later },
+        addition: .None,
+    }
+}
+
+/// Construct a `LicenseReq` from its license item and optional addition.
+@inline
+pub fn LicenseReq.new(move license: LicenseItem, move addition: Option<AdditionItem>) -> LicenseReq {
+    LicenseReq { license, addition }
+}
+
+/// Format a `LicenseReq` into its canonical SPDX string form.
+pub fn LicenseReq.to_str(req: LicenseReq) -> str {
+    let base: str = req.license.to_str()
+    match req.addition {
+        .Some(add) => {
+            let add_s: str = add.to_str()
+            let out: str = std.text.with_capacity(base.len() + 6u64 + add_s.len())
+            out.push(base)
+            out.push(" WITH ")
+            out.push(add_s)
+            out
+        }
+        .None => base,
+    }
+}
+
+impl std.Ord for LicenseReq {
+    fn cmp(a: Self, b: Self) -> Ordering {
+        std.Ord.cmp(a.license, b.license).then(cmp_opt_addition(a.addition, b.addition))
+    }
+
+    @inline
+    fn unordered(v: Self) -> bool {
+        let _ = v
+        false
+    }
+}
+
+impl std.Eq for LicenseReq {
+    @inline
+    fn eq(a: Self, b: Self) -> bool {
+        std.Ord.cmp(a, b) is Ordering.Equal
+    }
+}
+
+impl std.Show for LicenseReq {
+    fn show(req: Self, mut s: str) {
+        s.push(req.to_str())
+    }
+}
+
+/// Strip GNU `-only`, `-or-later`, or trailing `+` suffix from a byte slice (zero allocations).
+@inline
+priv fn strip_gnu_suffix(b: [u8]) -> [u8] {
+    if bytes_ends_with(b, "-or-later") {
+        b[0u64..b.len - 9u64]
+    } else if bytes_ends_with(b, "-only") {
+        b[0u64..b.len - 5u64]
+    } else {
+        trim_trailing_plus(b)
+    }
+}
+
+/// Parse next dot-delimited decimal integer starting at `pos` in `b`, advancing `pos` past any `.`.
+@inline
+priv fn next_version_num(b: [u8], pos: u64) -> (u64, u64) {
+    let i: u64 = pos
+    let acc: u64 = 0u64
+    while i < b.len && b[i] != 46u8 {
+        let digit: u64 = (b[i] - 48u8).to_u64()
+        acc = acc * 10u64 + digit
+        i += 1u64
+    }
+    let next_pos: u64 = if i < b.len && b[i] == 46u8 { i + 1u64 } else { i }
+    (acc, next_pos)
+}
+
+/// Compare two numeric dot-separated version components (e.g. `"2.1"` vs `"3.0"`, `"1.10"` vs `"1.2"`).
+priv fn cmp_version_components(a: [u8], b: [u8]) -> Ordering {
+    let pa: u64 = 0u64
+    let pb: u64 = 0u64
+    while pa < a.len || pb < b.len {
+        let (va, next_pa) = if pa < a.len { next_version_num(a, pa) } else { (0u64, pa) }
+        let (vb, next_pb) = if pb < b.len { next_version_num(b, pb) } else { (0u64, pb) }
+        if va < vb { return Ordering.Less }
+        if va > vb { return Ordering.Greater }
+        pa = next_pa
+        pb = next_pb
+    }
+    Ordering.Equal
+}
+
+/// Return true if candidate license bytes `cand` represent the same or newer version as `req` (for `or_later` matching).
+/// Zero heap allocations.
+priv fn bytes_satisfies_or_later(cand: [u8], req: [u8], allow_equal: bool) -> bool {
+    if bytes_starts_with(cand, "LPPL-") && bytes_starts_with(req, "LPPL-") {
+        let ord: Ordering = cmp_bytes_exact(cand, req)
+        return match ord {
+            Ordering.Greater => true,
+            Ordering.Equal => allow_equal,
+            Ordering.Less => false,
+        }
+    }
+    let ac: u64 = 0u64
+    let bc: u64 = 0u64
+    let seen_greater: bool = false
+    while ac <= cand.len && bc <= req.len {
+        let a_end: u64 = ac
+        while a_end < cand.len && cand[a_end] != 45u8 {
+            a_end += 1u64
+        }
+        let b_end: u64 = bc
+        while b_end < req.len && req[b_end] != 45u8 {
+            b_end += 1u64
+        }
+        let a_comp: [u8] = cand[ac..a_end]
+        let b_comp: [u8] = req[bc..b_end]
+        if cmp_bytes_exact(a_comp, b_comp) is Ordering.Equal {
+            // exact component match
+        } else if is_version_component(a_comp) && is_version_component(b_comp) {
+            let vord: Ordering = cmp_version_components(a_comp, b_comp)
+            match vord {
+                Ordering.Greater => seen_greater = true,
+                Ordering.Equal => {}
+                Ordering.Less => return false,
+            }
+        } else {
+            return false
+        }
+        let a_done: bool = a_end >= cand.len
+        let b_done: bool = b_end >= req.len
+        if a_done && b_done {
+            return allow_equal || seen_greater
+        }
+        if a_done || b_done {
+            return false
+        }
+        ac = a_end + 1u64
+        bc = b_end + 1u64
+    }
+    false
+}
+
+/// Check whether `req` (the requirement/grant) matches `other` (a concrete or later license),
+/// honoring both SPDX `+` and GNU `-or-later` version compatibility (e.g. `GPL-2.0-or-later` /
+/// `GPL-2.0+` matches `GPL-3.0-only` and `GPL-3.0-or-later`) as well as exact exception equality.
+/// Executes with zero heap allocations.
+pub fn LicenseReq.matches(req: LicenseReq, other: LicenseReq) -> bool {
+    if !(cmp_opt_addition(req.addition, other.addition) is Ordering.Equal) {
+        return false
+    }
+    match req.license {
+        .Spdx { id: req_id, or_later: req_plus } => match other.license {
+            .Spdx { id: oth_id, or_later: oth_plus } => {
+                let req_bytes: [u8] = LICENSE_NAMES[req_id.idx.to_u64()]
+                let oth_bytes: [u8] = LICENSE_NAMES[oth_id.idx.to_u64()]
+                let req_gnu: bool = req_id.is_gnu()
+                let oth_gnu: bool = oth_id.is_gnu()
+                let req_or_later: bool = req_plus || (req_gnu && bytes_ends_with(req_bytes, "-or-later"))
+                if !req_or_later {
+                    return req_id == oth_id && !oth_plus
+                }
+                if req_gnu != oth_gnu {
+                    return false
+                }
+                if req_id == oth_id {
+                    return true
+                }
+                if req_gnu {
+                    let req_stem: [u8] = strip_gnu_suffix(req_bytes)
+                    let oth_stem: [u8] = strip_gnu_suffix(oth_bytes)
+                    bytes_satisfies_or_later(oth_stem, req_stem, true)
+                } else {
+                    bytes_satisfies_or_later(oth_bytes, req_bytes, true)
+                }
+            }
+            .Other { .. } => false,
+        },
+        .Other { lic_ref: ref_a } => match other.license {
+            .Other { lic_ref: ref_b } => ref_a == ref_b,
+            .Spdx { .. } => false,
+        },
+    }
+}
+
+/// A licensee's accepted license (and optional `WITH` addition) that can be tested against
+/// license requirements placed by a licensor.
+@derive(Eq, Ord)
+pub struct Licensee {
+    priv inner: LicenseReq
+}
+
+impl std.Show for Licensee {
+    fn show(lic: Self, mut s: str) {
+        s.push(lic.to_str())
+    }
+}
+
+/// Construct a `Licensee` from its license item and optional addition (`or_later` is normalized to `false`).
+pub fn Licensee.new(move license: LicenseItem, move addition: Option<AdditionItem>) -> Licensee {
+    let norm_lic: LicenseItem = match move license {
+        .Spdx { id, .. } => LicenseItem.Spdx { id, or_later: false },
+        .Other { lic_ref } => LicenseItem.Other { lic_ref },
+    }
+    Licensee {
+        inner: LicenseReq { license: norm_lic, addition },
+    }
+}
+
+/// Parse a single license (+ optional `WITH` addition) in `STRICT` mode.
+@inline
+pub fn Licensee.parse(original: str) -> Licensee fails { ParseError } {
+    Licensee.parse_mode(original, ParseMode.strict())?
+}
+
+/// Parse a single license (+ optional `WITH` addition) using the given `ParseMode`.
+pub fn Licensee.parse_mode(original: str, mode: ParseMode) -> Licensee fails { ParseError } {
+    let lexer: Lexer = Lexer.new_mode(original, mode)
+    let first_opt: Option<LexerToken> = lexer.next()?
+    let first: LexerToken = match move first_opt {
+        .Some(t) => t,
+        .None => fail ParseError.new(original.clone(), Span.new(0u64, original.len()), ParseErrorReason.Empty),
+    }
+    let license: LicenseItem = match move first.token {
+        .Spdx { id } => {
+            if !mode.allow_deprecated && id.is_deprecated() {
+                fail ParseError.new(original.clone(), first.span, ParseErrorReason.DeprecatedLicenseId)
+            }
+            LicenseItem.Spdx { id, or_later: false }
+        }
+        .LicenseRef { doc_ref, lic_ref } => {
+            LicenseItem.Other { lic_ref: LicenseRef { doc_ref, lic_ref } }
+        }
+        _ => {
+            fail ParseError.new(
+                original.clone(),
+                first.span,
+                ParseErrorReason.Unexpected { expected: ["<license>"] },
+            )
+        }
+    }
+
+    let second_opt: Option<LexerToken> = lexer.next()?
+    let addition: Option<AdditionItem> = match move second_opt {
+        .None => .None,
+        .Some(lt) => match move lt.token {
+            .With => {
+                let third_opt: Option<LexerToken> = lexer.next()?
+                let third: LexerToken = match move third_opt {
+                    .Some(t) => t,
+                    .None => fail ParseError.new(original.clone(), lt.span, ParseErrorReason.Empty),
+                }
+                match move third.token {
+                    .Exception { id } => {
+                        if !mode.allow_deprecated && id.is_deprecated() {
+                            fail ParseError.new(original.clone(), third.span, ParseErrorReason.DeprecatedExceptionId)
+                        }
+                        .Some(AdditionItem.Spdx { id })
+                    }
+                    .AdditionRef { doc_ref, add_ref } => {
+                        .Some(AdditionItem.Other { add_ref: AdditionRef { doc_ref, add_ref } })
+                    }
+                    _ => {
+                        fail ParseError.new(
+                            original.clone(),
+                            third.span,
+                            ParseErrorReason.Unexpected { expected: ["<addition>"] },
+                        )
+                    }
+                }
+            }
+            _ => {
+                fail ParseError.new(
+                    original.clone(),
+                    lt.span,
+                    ParseErrorReason.Unexpected { expected: ["WITH"] },
+                )
+            }
+        },
+    }
+
+    let off: u64 = lexer.offset()
+    if off < original.len() {
+        let rem_ws: u64 = skip_whitespace_len(original, off)
+        let non_ws: u64 = off + rem_ws
+        if non_ws < original.len() {
+            fail ParseError.new(
+                original.clone(),
+                Span.new(non_ws, original.len()),
+                ParseErrorReason.Unexpected { expected: ["EOF", "whitespace"] },
+            )
+        }
+    }
+
+    Licensee {
+        inner: LicenseReq { license, addition },
+    }
+}
+
+/// Determine whether `lic` satisfies `req` using exact `EmbarkStudios/spdx` semantics
+/// (zero heap allocations).
+pub fn Licensee.satisfies(lic: Licensee, req: LicenseReq) -> bool {
+    if !(cmp_opt_addition(lic.inner.addition, req.addition) is Ordering.Equal) {
+        return false
+    }
+    match lic.inner.license {
+        .Spdx { id: a, .. } => match req.license {
+            .Spdx { id: b, or_later } => {
+                if a == b {
+                    return true
+                }
+                if !or_later {
+                    return false
+                }
+                bytes_satisfies_or_later(
+                    LICENSE_NAMES[a.idx.to_u64()],
+                    LICENSE_NAMES[b.idx.to_u64()],
+                    false,
+                )
+            }
+            .Other { .. } => false,
+        },
+        .Other { lic_ref: a } => match req.license {
+            .Other { lic_ref: b } => a == b,
+            .Spdx { .. } => false,
+        },
+    }
+}
+
+/// Compare a `Licensee` against a `LicenseReq` ignoring `or_later` (matches `EmbarkStudios/spdx` `PartialOrd<LicenseReq>`).
+pub fn Licensee.cmp_req(lic: Licensee, req: LicenseReq) -> Ordering {
+    let lic_ord: Ordering = match lic.inner.license {
+        .Spdx { id: a, .. } => match req.license {
+            .Spdx { id: b, .. } => std.Ord.cmp(a, b),
+            .Other { .. } => Ordering.Less,
+        },
+        .Other { lic_ref: a } => match req.license {
+            .Other { lic_ref: b } => std.Ord.cmp(a, b),
+            .Spdx { .. } => Ordering.Greater,
+        },
+    }
+    lic_ord.then(cmp_opt_addition(lic.inner.addition, req.addition))
+}
+
+/// Whether `lic` equals `req` ignoring `or_later`.
+@inline
+pub fn Licensee.eq_req(lic: Licensee, req: LicenseReq) -> bool {
+    lic.cmp_req(req) is Ordering.Equal
+}
+
+/// Borrow the underlying `LicenseReq`.
+@inline
+pub fn Licensee.as_req(lic: Licensee) -> view LicenseReq {
+    lic.inner
+}
+
+/// Consume `lic` and return its underlying `LicenseReq`.
+@inline
+pub fn Licensee.into_req(move lic: Licensee) -> LicenseReq {
+    lic.inner
+}
+
+/// Format `lic` as a canonical SPDX string.
+@inline
+pub fn Licensee.to_str(lic: Licensee) -> str {
+    lic.inner.to_str()
+}

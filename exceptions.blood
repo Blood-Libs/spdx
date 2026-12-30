@@ -1,0 +1,316 @@
+/// Complete SPDX License Exception List (v3.29.0) with O(log n) zero-allocation exact and case-insensitive lookup.
+/// Sourced from SPDX License List data (CC0-1.0) via `EmbarkStudios/spdx`.
+namespace spdx
+
+/// Total number of exception entries in the embedded SPDX Exception List.
+pub const EXCEPTION_COUNT: u64 = 86u64
+
+/// Metadata record for a single SPDX license exception.
+@derive(Eq, Show)
+pub struct Exception {
+    /// Canonical SPDX exception identifier (for example `"LLVM-exception"`).
+    pub name: str
+    /// Position in the sorted exception table.
+    pub index: u64
+    /// Bitmask of exception flags (such as `IS_DEPRECATED`).
+    pub flags: u8
+}
+
+/// Compact, `Copy` handle identifying an exception in the embedded SPDX Exception List.
+@derive(Copy, Eq, Ord, Hash)
+pub struct ExceptionId {
+    priv idx: u16
+}
+
+impl std.Show for ExceptionId {
+    fn show(id: Self, mut s: str) {
+        s.push(id.name())
+    }
+}
+
+/// Return the table index of `id`.
+@inline
+pub fn ExceptionId.index(id: ExceptionId) -> u64 {
+    id.idx.to_u64()
+}
+
+/// Return the canonical SPDX exception identifier string for `id`.
+@inline
+pub fn ExceptionId.name(id: ExceptionId) -> str {
+    EXCEPTION_NAMES[id.idx.to_u64()].clone()
+}
+
+/// Return the raw attribute flag bitmask for `id`.
+@inline
+pub fn ExceptionId.flags(id: ExceptionId) -> u8 {
+    EXCEPTION_FLAGS[id.idx.to_u64()]
+}
+
+/// Return the complete `Exception` metadata record for `id`.
+pub fn ExceptionId.info(id: ExceptionId) -> Exception {
+    let i: u64 = id.idx.to_u64()
+    Exception {
+        name: EXCEPTION_NAMES[i].clone(),
+        index: i,
+        flags: EXCEPTION_FLAGS[i],
+    }
+}
+
+/// Returns `true` if the exception identifier has been deprecated by SPDX.
+@inline
+pub fn ExceptionId.is_deprecated(id: ExceptionId) -> bool {
+    (EXCEPTION_FLAGS[id.idx.to_u64()] & IS_DEPRECATED) != 0u8
+}
+
+/// Return the number of SPDX exceptions in the table.
+@inline
+pub fn exception_count() -> u64 {
+    EXCEPTION_COUNT
+}
+
+/// Return the `ExceptionId` at sorted table index `index`, or `.None` if out of bounds.
+@inline
+pub fn exception_at(index: u64) -> Option<ExceptionId> {
+    if index < EXCEPTION_COUNT {
+        .Some(ExceptionId { idx: index.to_u16() })
+    } else {
+        .None
+    }
+}
+
+/// Look up an SPDX `ExceptionId` by exact identifier in O(log n) time and 0 heap allocations.
+pub fn exception_id_bytes(target: [u8]) -> Option<ExceptionId> {
+    if target.len == 0u64 { return .None }
+    let lo: u64 = 0u64
+    let hi: u64 = EXCEPTION_COUNT
+    while lo < hi {
+        let mid: u64 = lo + ((hi - lo) >> 1u64)
+        let entry: [u8] = EXCEPTION_NAMES[mid]
+        match cmp_bytes_exact(entry, target) {
+            Ordering.Equal => return .Some(ExceptionId { idx: mid.to_u16() }),
+            Ordering.Less => lo = mid + 1u64,
+            Ordering.Greater => hi = mid,
+        }
+    }
+    .None
+}
+
+/// Look up an SPDX `ExceptionId` by exact identifier in O(log n) time and 0 heap allocations.
+@inline
+pub fn exception_id(name: str) -> Option<ExceptionId> {
+    exception_id_bytes(name)
+}
+
+/// Look up an SPDX `ExceptionId` case-insensitively in O(log n) time and 0 heap allocations.
+pub fn exception_id_ignore_case_bytes(target: [u8]) -> Option<ExceptionId> {
+    if target.len == 0u64 { return .None }
+    let lo: u64 = 0u64
+    let hi: u64 = EXCEPTION_COUNT
+    while lo < hi {
+        let mid: u64 = lo + ((hi - lo) >> 1u64)
+        let idx: u64 = EXCEPTION_CI_ORDER[mid].to_u64()
+        let entry: [u8] = EXCEPTION_NAMES[idx]
+        match cmp_bytes_ci(entry, target) {
+            Ordering.Equal => return .Some(ExceptionId { idx: idx.to_u16() }),
+            Ordering.Less => lo = mid + 1u64,
+            Ordering.Greater => hi = mid,
+        }
+    }
+    .None
+}
+
+/// Look up an SPDX `ExceptionId` case-insensitively in O(log n) time and 0 heap allocations.
+@inline
+pub fn exception_id_ignore_case(name: str) -> Option<ExceptionId> {
+    exception_id_ignore_case_bytes(name)
+}
+
+/// Sorted SPDX exception identifiers (ASCII byte order).
+priv const EXCEPTION_NAMES: [str; 86] = [
+    "389-exception",
+    "Asterisk-exception",
+    "Asterisk-linking-protocols-exception",
+    "Autoconf-exception-2.0",
+    "Autoconf-exception-3.0",
+    "Autoconf-exception-generic",
+    "Autoconf-exception-generic-3.0",
+    "Autoconf-exception-macro",
+    "Bison-exception-1.24",
+    "Bison-exception-2.2",
+    "Bootloader-exception",
+    "CGAL-linking-exception",
+    "CLISP-exception-2.0",
+    "Classpath-exception-2.0",
+    "Classpath-exception-2.0-short",
+    "DigiRule-FOSS-exception",
+    "Digia-Qt-LGPL-exception-1.1",
+    "FLTK-exception",
+    "Fawkes-Runtime-exception",
+    "Font-exception-2.0",
+    "GCC-exception-2.0",
+    "GCC-exception-2.0-note",
+    "GCC-exception-3.1",
+    "GNAT-exception",
+    "GNOME-examples-exception",
+    "GNU-compiler-exception",
+    "GPL-3.0-389-ds-base-exception",
+    "GPL-3.0-interface-exception",
+    "GPL-3.0-linking-exception",
+    "GPL-3.0-linking-source-exception",
+    "GPL-CC-1.0",
+    "GStreamer-exception-2005",
+    "GStreamer-exception-2008",
+    "Gmsh-exception",
+    "Google-Patent-WebM",
+    "Independent-modules-exception",
+    "KiCad-libraries-exception",
+    "LGPL-3.0-linking-exception",
+    "LLGPL",
+    "LLVM-exception",
+    "LZMA-exception",
+    "Libtool-exception",
+    "Linux-syscall-note",
+    "Nokia-Qt-exception-1.1",
+    "OCCT-exception-1.0",
+    "OCaml-LGPL-linking-exception",
+    "OpenJDK-assembly-exception-1.0",
+    "PCRE2-exception",
+    "PS-or-PDF-font-exception-20170817",
+    "QPL-1.0-INRIA-2004-exception",
+    "Qt-GPL-exception-1.0",
+    "Qt-LGPL-exception-1.1",
+    "Qwt-exception-1.0",
+    "RRDtool-FLOSS-exception-2.0",
+    "SANE-exception",
+    "SHL-2.0",
+    "SHL-2.1",
+    "SWI-exception",
+    "Simple-Library-Usage-exception",
+    "Spelling-Provider-LGPL-exception",
+    "Swift-exception",
+    "Texinfo-exception",
+    "UBDL-exception",
+    "Universal-FOSS-exception-1.0",
+    "WxWindows-exception-3.1",
+    "cryptsetup-OpenSSL-exception",
+    "eCos-exception-2.0",
+    "erlang-otp-linking-exception",
+    "fmt-exception",
+    "freertos-exception-2.0",
+    "gnu-javamail-exception",
+    "harbour-exception",
+    "i2p-gpl-java-exception",
+    "kvirc-openssl-exception",
+    "libpri-OpenH323-exception",
+    "mif-exception",
+    "mxml-exception",
+    "openvpn-openssl-exception",
+    "polyparse-exception",
+    "romic-exception",
+    "rsync-linking-exception",
+    "sqlitestudio-OpenSSL-exception",
+    "stunnel-exception",
+    "u-boot-exception-2.0",
+    "vsftpd-openssl-exception",
+    "x11vnc-openssl-exception",
+]
+
+/// Attribute flag bitmasks parallel to `EXCEPTION_NAMES`.
+priv const EXCEPTION_FLAGS: [u8; 86] = [
+    0u8,
+    0u8,
+    0u8,
+    0u8,
+    0u8,
+    0u8,
+    0u8,
+    0u8,
+    0u8,
+    0u8,
+    0u8,
+    0u8,
+    0u8,
+    0u8,
+    0u8,
+    0u8,
+    0u8,
+    0u8,
+    0u8,
+    0u8,
+    0u8,
+    0u8,
+    0u8,
+    0u8,
+    0u8,
+    0u8,
+    0u8,
+    0u8,
+    0u8,
+    0u8,
+    0u8,
+    0u8,
+    0u8,
+    0u8,
+    0u8,
+    0u8,
+    0u8,
+    0u8,
+    0u8,
+    0u8,
+    0u8,
+    0u8,
+    0u8,
+    IS_DEPRECATED,
+    0u8,
+    0u8,
+    0u8,
+    0u8,
+    0u8,
+    0u8,
+    0u8,
+    0u8,
+    0u8,
+    0u8,
+    0u8,
+    0u8,
+    0u8,
+    0u8,
+    0u8,
+    0u8,
+    0u8,
+    0u8,
+    0u8,
+    0u8,
+    0u8,
+    0u8,
+    0u8,
+    0u8,
+    0u8,
+    0u8,
+    0u8,
+    0u8,
+    0u8,
+    0u8,
+    0u8,
+    0u8,
+    0u8,
+    0u8,
+    0u8,
+    0u8,
+    0u8,
+    0u8,
+    0u8,
+    0u8,
+    0u8,
+    0u8,
+]
+
+/// Indices into `EXCEPTION_NAMES` sorted in ASCII case-insensitive order for O(log n) case-insensitive binary search.
+priv const EXCEPTION_CI_ORDER: [u16; 86] = [
+    0u16, 1u16, 2u16, 3u16, 4u16, 5u16, 6u16, 7u16, 8u16, 9u16, 10u16, 11u16, 13u16, 14u16, 12u16, 65u16,
+    16u16, 15u16, 66u16, 67u16, 18u16, 17u16, 68u16, 19u16, 69u16, 20u16, 21u16, 22u16, 33u16, 23u16, 24u16, 25u16,
+    70u16, 34u16, 26u16, 27u16, 28u16, 29u16, 30u16, 31u16, 32u16, 71u16, 72u16, 35u16, 36u16, 73u16, 37u16, 74u16,
+    41u16, 42u16, 38u16, 39u16, 40u16, 75u16, 76u16, 43u16, 45u16, 44u16, 46u16, 77u16, 47u16, 78u16, 48u16, 49u16,
+    50u16, 51u16, 52u16, 79u16, 53u16, 80u16, 54u16, 55u16, 56u16, 58u16, 59u16, 81u16, 82u16, 57u16, 60u16, 61u16,
+    83u16, 62u16, 63u16, 84u16, 64u16, 85u16,
+]

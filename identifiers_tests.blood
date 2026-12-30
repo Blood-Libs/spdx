@@ -1,0 +1,197 @@
+/// Comprehensive test suite for SPDX license & exception tables, flags, and zero-allocation lookups.
+namespace spdx
+
+test "spdx_list: handles deprecation" {
+    let .Some(lic) = license_id("GPL-3.0-with-autoconf-exception") else { assert false; return }
+    assert lic.is_deprecated()
+    assert lic.full_name() == "GNU General Public License v3.0 w/Autoconf exception"
+}
+
+test "spdx_list: handles FSF only" {
+    let .Some(x11) = license_id("X11") else { assert false; return }
+    assert x11.is_fsf_free_libre() && x11.is_fsf_libre() && !x11.is_osi_approved()
+    assert x11.full_name() == "X11 License"
+}
+
+test "spdx_list: handles OSI only" {
+    let .Some(rscpl) = license_id("RSCPL") else { assert false; return }
+    assert rscpl.is_osi_approved() && !rscpl.is_fsf_free_libre()
+    assert rscpl.full_name() == "Ricoh Source Code Public License"
+}
+
+test "spdx_list: handles FSF and OSI" {
+    let .Some(cat) = license_id("Sleepycat") else { assert false; return }
+    assert cat.is_fsf_free_libre() && cat.is_osi_approved()
+    assert cat.full_name() == "Sleepycat License"
+}
+
+test "spdx_list: handles neither FSF nor OSI" {
+    let .Some(adobe) = license_id("Adobe-2006") else { assert false; return }
+    assert !adobe.is_fsf_free_libre() && !adobe.is_osi_approved()
+    assert adobe.full_name() == "Adobe Systems Incorporated Source Code License Agreement"
+}
+
+test "spdx_list: handles deprecated FSF and OSI with trailing plus" {
+    let .Some(lic) = license_id("LGPL-2.1+") else { assert false; return }
+    assert lic.is_deprecated() && lic.is_fsf_free_libre() && lic.is_osi_approved()
+    assert lic.full_name() == "GNU Lesser General Public License v2.1 only"
+}
+
+test "spdx_list: handles exception deprecation" {
+    let .Some(e) = exception_id("Nokia-Qt-exception-1.1") else { assert false; return }
+    assert e.is_deprecated()
+    assert e.name() == "Nokia-Qt-exception-1.1"
+    let .Some(llvm) = exception_id("LLVM-exception") else { assert false; return }
+    assert !llvm.is_deprecated()
+    assert "${llvm}" == "LLVM-exception"
+}
+
+test "spdx_list: handles copyleft and GNU flags" {
+    let .Some(g) = license_id("GPL-3.0-or-later") else { assert false; return }
+    assert g.is_copyleft()
+    assert g.is_gnu()
+    assert g.is_osi_approved()
+    assert g.is_fsf_free_libre()
+    assert !g.is_deprecated()
+    assert g.full_name() == "GNU General Public License v3.0 or later"
+    assert g.version() == .Some("3.0")
+    assert g.base() == "GPL"
+
+    let .Some(b) = license_id("BSD-3-Clause") else { assert false; return }
+    assert b.is_fsf_free_libre() && b.is_osi_approved() && !b.is_deprecated() && !b.is_copyleft() && !b.is_gnu()
+    assert b.version() == .Some("3")
+    assert b.base() == "BSD"
+    assert b.full_name() == "BSD 3-Clause \"New\" or \"Revised\" License"
+
+    let .Some(a) = license_id("Aladdin") else { assert false; return }
+    assert a.version() == .None
+    assert a.base() == "Aladdin"
+
+    let .Some(m) = license_id("MIT") else { assert false; return }
+    assert m.base() == "MIT"
+    assert m.version() == .None
+    assert "${m}" == "MIT"
+}
+
+test "spdx_list: version and counts" {
+    assert license_version() == "3.29.0"
+    assert license_count() == 747u64
+    assert exception_count() == 86u64
+    assert license_at(747u64) == .None
+    assert exception_at(86u64) == .None
+}
+
+test "spdx_list: every license roundtrips exact and case-insensitive binary search" {
+    for i in 0u64..license_count() {
+        let .Some(id) = license_at(i) else { assert false; return }
+        assert id.index() == i
+        let name = id.name()
+        if name.ends_with("+") {
+            let trimmed = name[0u64..name.len() - 1u64].clone()
+            assert license_id(name) == license_id(trimmed)
+            assert license_id_ignore_case(name) == license_id_ignore_case(trimmed)
+        } else {
+            assert license_id(name) == .Some(id)
+            assert license_id_ignore_case(name) == .Some(id)
+        }
+        let info = id.info()
+        assert info.index == i
+        assert info.name == name
+        assert info.flags == id.flags()
+    }
+    assert license_id("mit") == .None
+    assert license_id_ignore_case("mit") == license_id("MIT")
+    assert license_id_ignore_case("aPaChE-2.0") == license_id("Apache-2.0")
+    assert license_id_ignore_case("ANY-osi") == license_id("any-OSI")
+    assert license_id_ignore_case("ZLIB-ACKNOWLEDGEMENT") == license_id("zlib-acknowledgement")
+    assert license_id_ignore_case("0bsd") == license_id("0BSD")
+    assert license_id_ignore_case("bsd-3-clause-no-nuclear-license-2014") == license_id("BSD-3-Clause-No-Nuclear-License-2014")
+    assert license_id("") == .None
+    assert license_id("+") == .None
+    assert license_id_ignore_case("") == .None
+    assert license_id_ignore_case("+++") == .None
+}
+
+test "spdx_list: every exception roundtrips exact and case-insensitive binary search" {
+    for i in 0u64..exception_count() {
+        let .Some(id) = exception_at(i) else { assert false; return }
+        assert id.index() == i
+        let name = id.name()
+        assert exception_id(name) == .Some(id)
+        assert exception_id_ignore_case(name) == .Some(id)
+        let info = id.info()
+        assert info.index == i
+        assert info.name == name
+        assert info.flags == id.flags()
+    }
+    assert exception_id("llvm-exception") == .None
+    assert exception_id_ignore_case("llvm-exception") == exception_id("LLVM-exception")
+    assert exception_id_ignore_case("X11VNC-OPENSSL-EXCEPTION") == exception_id("x11vnc-openssl-exception")
+    assert exception_id_ignore_case("389-EXCEPTION") == exception_id("389-exception")
+    assert exception_id("") == .None
+    assert exception_id_ignore_case("") == .None
+}
+
+test "spdx_list: gnu_license_id and imprecise_license_id" {
+    assert gnu_license_id("GPL-2.0", false) == license_id("GPL-2.0-only")
+    assert gnu_license_id("GPL-2.0", true) == license_id("GPL-2.0-or-later")
+    assert gnu_license_id("GPL-3.0-only", true) == license_id("GPL-3.0-only")
+    assert gnu_license_id("GPL-3.0-or-later", false) == license_id("GPL-3.0-or-later")
+    assert gnu_license_id("LGPL-2.1", true) == license_id("LGPL-2.1-or-later")
+    assert gnu_license_id("GFDL-1.2-invariants", true) == license_id("GFDL-1.2-invariants-or-later")
+    assert gnu_license_id("NOPE-1.0", true) == .None
+
+    let .Some(pair1) = imprecise_license_id("simplified bsd license") else { assert false; return }
+    assert license_id("BSD-2-Clause") == .Some(pair1.0)
+    assert pair1.1 == 22u64
+
+    let .Some(pair2) = imprecise_license_id("Apache/MIT") else { assert false; return }
+    assert license_id("Apache-2.0") == .Some(pair2.0)
+    assert pair2.1 == 6u64
+
+    assert imprecise_license_id("unknown-thing") == .None
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_lookups() -> bool {
+    let l1 = license_id("MIT")
+    let l2 = license_id("BSD-3-Clause-No-Nuclear-License-2014")
+    let l3 = license_id("BitTorrent-1.1+")
+    let l4 = license_id("NOT-A-REAL-LICENSE-IDENTIFIER-AT-ALL")
+    let c1 = license_id_ignore_case("bsd-3-clause-no-nuclear-license-2014")
+    let c2 = license_id_ignore_case("ZLIB-ACKNOWLEDGEMENT")
+    let e1 = exception_id("LLVM-exception")
+    let e2 = exception_id("Asterisk-linking-protocols-exception")
+    let e3 = exception_id("NOT-AN-EXCEPTION-AT-ALL-LONG-STRING")
+    let ec1 = exception_id_ignore_case("asterisk-linking-protocols-exception")
+    let g1 = gnu_license_id("GPL-2.0", true)
+    let g2 = gnu_license_id("GFDL-1.2-invariants", true)
+    let imp = imprecise_license_id("simplified bsd license")
+    let flags_ok = match l1 {
+        .Some(id) => id.is_osi_approved() && id.is_fsf_libre() && !id.is_copyleft() && !id.is_gnu() && !id.is_deprecated(),
+        .None => false,
+    }
+    let exc_ok = match e2 {
+        .Some(id) => !id.is_deprecated(),
+        .None => false,
+    }
+    l1.is_some()
+        && l2.is_some()
+        && l3.is_some()
+        && l4.is_none()
+        && c1 == l2
+        && c2.is_some()
+        && e1.is_some()
+        && e2.is_some()
+        && e3.is_none()
+        && ec1 == e2
+        && g1.is_some()
+        && g2.is_some()
+        && imp.is_some()
+        && flags_ok
+        && exc_ok
+}
+
+test "zero heap allocations in license_id, exception_id, CI lookups, gnu_license_id, and imprecise_license_id" {
+    assert zero_alloc_lookups()
+}

@@ -1,0 +1,192 @@
+/// Linear RPN boolean evaluator and policy helpers (`evaluate`, `evaluate_with_failures`, OSI/FSF/copyleft checks).
+namespace spdx
+
+/// Heap-backed fallback evaluator for extraordinarily deep right-nested expressions (> 64 active stack slots).
+priv fn evaluate_deep(e: Expression, allow: LicenseReq -> bool) -> bool {
+    let stack: Vec<bool> = Vec.with_capacity<bool>(e.expr.len())
+    for node in e.expr {
+        match node {
+            .Req { req } => stack.push(allow(req.req)),
+            .Op { op } => {
+                let a: bool = stack.pop() catch { NotFound {} => false }
+                let b: bool = stack.pop() catch { NotFound {} => false }
+                let res: bool = match op {
+                    .And => a && b,
+                    .Or => a || b,
+                }
+                stack.push(res)
+            }
+        }
+    }
+    stack.pop() catch { NotFound {} => false }
+}
+
+/// Evaluate `e` linearly over its RPN representation using a fixed 64-slot stack (0 heap allocations).
+/// Automatically falls back to a dynamic stack only if nesting depth exceeds 64.
+pub fn Expression.evaluate(e: Expression, allow: LicenseReq -> bool) -> bool {
+    let stack: [bool; 64] = [false; 64]
+    let sp: u64 = 0u64
+    for node in e.expr {
+        match node {
+            .Req { req } => {
+                if sp >= 64u64 {
+                    return evaluate_deep(e, allow)
+                }
+                stack[sp] = allow(req.req)
+                sp += 1u64
+            }
+            .Op { op } => {
+                if sp < 2u64 { return false }
+                let a: bool = stack[sp - 1u64]
+                let b: bool = stack[sp - 2u64]
+                stack[sp - 2u64] = match op {
+                    .And => a && b,
+                    .Or => a || b,
+                }
+                sp -= 1u64
+            }
+        }
+    }
+    if sp == 0u64 { false } else { stack[sp - 1u64] }
+}
+
+/// Heap-backed fallback for `evaluate_with_req_failures` when nesting depth exceeds 64.
+priv fn evaluate_with_req_failures_deep(
+    e: Expression,
+    allow: LicenseReq -> bool,
+) -> Result<(), Vec<ExpressionReq>> {
+    let stack: Vec<bool> = Vec.with_capacity<bool>(e.expr.len())
+    let failures: Vec<ExpressionReq> = Vec.new<ExpressionReq>()
+    for node in e.expr {
+        match node {
+            .Req { req } => {
+                let ok: bool = allow(req.req)
+                stack.push(ok)
+                if !ok {
+                    failures.push(req.clone())
+                }
+            }
+            .Op { op } => {
+                let a: bool = stack.pop() catch { NotFound {} => false }
+                let b: bool = stack.pop() catch { NotFound {} => false }
+                let res: bool = match op {
+                    .And => a && b,
+                    .Or => a || b,
+                }
+                stack.push(res)
+            }
+        }
+    }
+    let final_ok: bool = stack.pop() catch { NotFound {} => false }
+    if final_ok { Result.Ok(()) } else { Result.Err(failures) }
+}
+
+/// Evaluate `e`, returning `Result.Ok(())` if satisfied or `Result.Err(unmet_reqs)` with spans if unsatisfied.
+pub fn Expression.evaluate_with_req_failures(
+    e: Expression,
+    allow: LicenseReq -> bool,
+) -> Result<(), Vec<ExpressionReq>> {
+    let stack: [bool; 64] = [false; 64]
+    let sp: u64 = 0u64
+    let failures: Vec<ExpressionReq> = Vec.new<ExpressionReq>()
+    for node in e.expr {
+        match node {
+            .Req { req } => {
+                if sp >= 64u64 {
+                    return evaluate_with_req_failures_deep(e, allow)
+                }
+                let ok: bool = allow(req.req)
+                stack[sp] = ok
+                sp += 1u64
+                if !ok {
+                    failures.push(req.clone())
+                }
+            }
+            .Op { op } => {
+                if sp < 2u64 { return Result.Err(failures) }
+                let a: bool = stack[sp - 1u64]
+                let b: bool = stack[sp - 2u64]
+                stack[sp - 2u64] = match op {
+                    .And => a && b,
+                    .Or => a || b,
+                }
+                sp -= 1u64
+            }
+        }
+    }
+    if sp > 0u64 && stack[sp - 1u64] {
+        Result.Ok(())
+    } else {
+        Result.Err(failures)
+    }
+}
+
+/// Evaluate `e`, returning `Result.Ok(())` if satisfied or `Result.Err(unmet_reqs)` listing the blocking `LicenseReq`s.
+pub fn Expression.evaluate_with_failures(
+    e: Expression,
+    allow: LicenseReq -> bool,
+) -> Result<(), Vec<LicenseReq>> {
+    let res: Result<(), Vec<ExpressionReq>> = e.evaluate_with_req_failures(allow)
+    match move res {
+        .Ok(_) => Result.Ok(()),
+        .Err(ereqs) => {
+            let out: Vec<LicenseReq> = Vec.with_capacity<LicenseReq>(ereqs.len())
+            for er in move ereqs {
+                out.push(er.req)
+            }
+            Result.Err(out)
+        }
+    }
+}
+
+/// Return `true` if `e` can be satisfied using exclusively OSI-approved SPDX licenses.
+pub fn Expression.is_osi_approved(e: Expression) -> bool {
+    e.evaluate { req =>
+        match req.license.id() {
+            .Some(id) => id.is_osi_approved(),
+            .None => false,
+        }
+    }
+}
+
+/// Return `true` if `e` can be satisfied using exclusively FSF free/libre SPDX licenses.
+pub fn Expression.is_fsf_libre(e: Expression) -> bool {
+    e.evaluate { req =>
+        match req.license.id() {
+            .Some(id) => id.is_fsf_free_libre(),
+            .None => false,
+        }
+    }
+}
+
+/// Alias for `Expression.is_fsf_libre`.
+@inline
+pub fn Expression.is_fsf_free_libre(e: Expression) -> bool {
+    e.is_fsf_libre()
+}
+
+/// Return `true` if every valid way to satisfy `e` requires at least one copyleft SPDX license.
+///
+/// Evaluated via De Morgan duality: `!e.evaluate { req => !is_copyleft(req) }`, so
+/// `MIT OR GPL-3.0-only` is `false` (MIT avoids copyleft), while `MIT AND GPL-3.0-only`
+/// and `GPL-2.0-only OR GPL-3.0-only` are `true`.
+pub fn Expression.is_copyleft(e: Expression) -> bool {
+    !e.evaluate { req =>
+        match req.license.id() {
+            .Some(id) => !id.is_copyleft(),
+            .None => true,
+        }
+    }
+}
+
+/// Return `true` if the provided slice of accepted `Licensee`s satisfies `e` (zero heap allocations).
+pub fn Expression.satisfies(e: Expression, accepted: [Licensee]) -> bool {
+    e.evaluate { req =>
+        for lic in accepted {
+            if lic.satisfies(req) {
+                return true
+            }
+        }
+        false
+    }
+}

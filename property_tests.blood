@@ -1,0 +1,177 @@
+/// Property and fuzz tests using `std.Tape`: trap-free parsing on arbitrary inputs,
+/// canonical roundtrip & idempotence, evaluator equivalence, and `LicenseReq.matches` invariants.
+namespace spdx
+
+priv const SAMPLE_LICENSES: [str; 10] = [
+    "MIT",
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "MPL-2.0",
+    "GPL-3.0-only",
+    "GPL-2.0-or-later",
+    "LGPL-2.1-or-later",
+]
+
+priv const SAMPLE_EXCEPTIONS: [str; 4] = [
+    "LLVM-exception",
+    "Classpath-exception-2.0",
+    "GCC-exception-3.1",
+    "Linux-syscall-note",
+]
+
+priv const FUZZ_ALPHABET: [u8; 40] = [
+    40u8, 41u8, 43u8, 45u8, 46u8, 47u8, 58u8, 32u8, 9u8, 10u8,
+    65u8, 68u8, 71u8, 73u8, 76u8, 77u8, 78u8, 79u8, 80u8, 82u8,
+    84u8, 87u8, 97u8, 100u8, 101u8, 105u8, 109u8, 111u8, 114u8, 116u8,
+    48u8, 49u8, 50u8, 51u8, 33u8, 64u8, 35u8, 63u8, 95u8, 126u8,
+]
+
+/// Draw a random ASCII string from `FUZZ_ALPHABET` of length `0..=max_len`.
+priv fn draw_fuzz_str(mut t: std.Tape, max_len: u64) -> str {
+    let n: u64 = t.pick(max_len + 1u64)
+    let out: str = std.text.with_capacity(n)
+    for _ in 0u64..n {
+        let ch: u8 = FUZZ_ALPHABET[t.pick(40u64)] & 127u8
+        out.push_byte(ch)
+    }
+    out
+}
+
+/// Draw a valid random SPDX leaf expression (license, optional `+` on non-GNU, optional `WITH` exception, or ref).
+priv fn draw_valid_leaf(mut t: std.Tape) -> str {
+    let kind: u64 = t.pick(12u64)
+    if kind == 0u64 {
+        return "LicenseRef-Custom-1.0"
+    }
+    if kind == 1u64 {
+        return "DocumentRef-Doc1:LicenseRef-Custom-2.0"
+    }
+    let idx: u64 = t.pick(10u64)
+    let out: str = SAMPLE_LICENSES[idx].clone()
+    // Apply `+` only to non-GNU licenses (indices 0..7)
+    if idx < 7u64 && t.pick(3u64) == 0u64 {
+        out.push("+")
+    }
+    if t.pick(4u64) == 0u64 {
+        out.push(" WITH ")
+        let ek: u64 = t.pick(6u64)
+        if ek < 4u64 {
+            out.push(SAMPLE_EXCEPTIONS[ek])
+        } else if ek == 4u64 {
+            out.push("AdditionRef-Extra-1")
+        } else {
+            out.push("DocumentRef-D2:AdditionRef-Extra-2")
+        }
+    }
+    out
+}
+
+/// Draw a valid random compound SPDX expression tree of bounded depth.
+priv fn draw_valid_expr(mut t: std.Tape, depth: u64) -> str {
+    if depth == 0u64 || t.pick(3u64) == 0u64 {
+        let leaf: str = draw_valid_leaf(mut t)
+        if t.pick(4u64) == 0u64 {
+            let wrapped: str = "("
+            wrapped.push(leaf)
+            wrapped.push(")")
+            return wrapped
+        }
+        return leaf
+    }
+    let left: str = draw_valid_expr(mut t, depth - 1u64)
+    let right: str = draw_valid_expr(mut t, depth - 1u64)
+    let op: str = if t.pick(2u64) == 0u64 { " AND " } else { " OR " }
+    let wrap: bool = t.pick(2u64) == 0u64
+    let out: str = std.text.with_capacity(left.len() + right.len() + 8u64)
+    if wrap { out.push("(") }
+    out.push(left)
+    out.push(op)
+    out.push(right)
+    if wrap { out.push(")") }
+    out
+}
+
+test "property: arbitrary fuzz strings never trap on parsers, lexer, canonicalize, or lookups" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    for _ in 0u64..24u64 {
+        let s: str = draw_fuzz_str(mut t, 48u64)
+        let r_strict: Result<Expression, ParseError> = try Expression.parse(s)
+        let r_lax: Result<Expression, ParseError> = try Expression.parse_mode(s, ParseMode.lax())
+        let r_canon: Result<Option<str>, ParseError> = try Expression.canonicalize(s)
+        let r_lic: Result<Licensee, ParseError> = try Licensee.parse(s)
+        let lex: Lexer = Lexer.new_mode(s, ParseMode.lax())
+        let r_toks: Result<Vec<LexerToken>, ParseError> = try lex.tokenize()
+        let _ = license_id(s)
+        let _ = license_id_ignore_case(s)
+        let _ = exception_id(s)
+        let _ = exception_id_ignore_case(s)
+        assert r_strict.is_ok() || r_strict.is_err()
+        assert r_lax.is_ok() || r_lax.is_err()
+        assert r_canon.is_ok() || r_canon.is_err()
+        assert r_lic.is_ok() || r_lic.is_err()
+        assert r_toks.is_ok() || r_toks.is_err()
+    }
+}
+
+test "property: random valid expressions roundtrip canonical() and preserve semantics" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    for _ in 0u64..16u64 {
+        let expr_str: str = draw_valid_expr(mut t, 3u64)
+        let e: Expression = Expression.parse(expr_str)?
+        let canon: str = e.canonical()
+        let reparsed: Expression = Expression.parse(canon)?
+
+        // Canonicalization is idempotent and semantically identical under random truth assignments.
+        assert reparsed.canonical() == canon
+
+        let mask: u64 = t.pick(1024u64)
+        let v1: bool = e.evaluate { req =>
+            match req.license.id() {
+                .Some(id) => ((mask >> (id.index() & 9u64)) & 1u64) != 0u64,
+                .None => (mask & 1u64) != 0u64,
+            }
+        }
+        let v2: bool = reparsed.evaluate { req =>
+            match req.license.id() {
+                .Some(id) => ((mask >> (id.index() & 9u64)) & 1u64) != 0u64,
+                .None => (mask & 1u64) != 0u64,
+            }
+        }
+        assert v1 == v2
+
+        let res = e.evaluate_with_failures { req =>
+            match req.license.id() {
+                .Some(id) => ((mask >> (id.index() & 9u64)) & 1u64) != 0u64,
+                .None => (mask & 1u64) != 0u64,
+            }
+        }
+        assert res.is_ok() == v1
+        if res is .Err(fails) {
+            assert !fails.is_empty()
+        }
+    }
+}
+
+test "property: LicenseReq.matches is reflexive and strictly respects exceptions" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    for _ in 0u64..20u64 {
+        let idx: u64 = t.pick(license_count())
+        let .Some(id) = license_at(idx) else { assert false; return }
+        let or_later: bool = t.pick(2u64) == 0u64
+        let req_plain: LicenseReq = LicenseReq.from_id_or_later(id, or_later)
+        assert req_plain.matches(req_plain)
+
+        let eidx: u64 = t.pick(exception_count())
+        let .Some(eid) = exception_at(eidx) else { assert false; return }
+        let req_exc: LicenseReq = LicenseReq.new(
+            req_plain.license.clone(),
+            .Some(AdditionItem.Spdx { id: eid }),
+        )
+        assert req_exc.matches(req_exc)
+        assert !req_plain.matches(req_exc)
+        assert !req_exc.matches(req_plain)
+    }
+}

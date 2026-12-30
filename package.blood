@@ -1,0 +1,8 @@
+/// Pure Blood SPDX License List (v3.29.0) & Expression Parser, Canonicalizer, and Policy Evaluator.
+/// Zero capabilities (`caps: []`), zero `unsafe`, zero external dependencies, 100% freestanding `wasm32-unknown-unknown` compatible.
+Package {
+    name: "spdx"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

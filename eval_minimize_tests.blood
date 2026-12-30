@@ -1,0 +1,423 @@
+/// Evaluator, `LicenseReq.matches`, `Licensee.satisfies`, OSI/FSF/copyleft, and minimizer tests.
+/// Ports all test cases from `EmbarkStudios/spdx/tests/check.rs` plus `LicenseReq.matches`, deep nesting, and zero-alloc budgets.
+namespace spdx
+
+priv fn exact(req: LicenseReq, lic_str: str) -> bool {
+    let parsed: Result<Licensee, ParseError> = try Licensee.parse_mode(lic_str, ParseMode.lax())
+    match parsed {
+        .Ok(lic) => lic.satisfies(req),
+        .Err(_) => false,
+    }
+}
+
+priv fn must_licensee(s: str) -> Licensee {
+    Licensee.parse_mode(s, ParseMode.lax()) catch {
+        ParseError { .. } => Licensee.new(LicenseItem.Other { lic_ref: LicenseRef { doc_ref: .None, lic_ref: "" } }, .None)
+    }
+}
+
+priv fn req_of(name: str) -> LicenseReq {
+    match license_id(name) {
+        .Some(id) => LicenseReq.from_id(id),
+        .None => LicenseReq.new(LicenseItem.Other { lic_ref: LicenseRef { doc_ref: .None, lic_ref: name.clone() } }, .None),
+    }
+}
+
+test "eval: single OR, LAX OR, single AND, precedence OR < AND" {
+    let e_or: Expression = Expression.parse("Apache-2.0 OR MIT")?
+    assert e_or.evaluate_with_failures { req => exact(req, "MIT") }.is_ok()
+    assert e_or.evaluate_with_failures { req => exact(req, "Apache-2.0") }.is_ok()
+    let fail_or = e_or.evaluate_with_failures { req => exact(req, "ISC") }
+    assert fail_or == Result.Err([req_of("Apache-2.0"), req_of("MIT")])
+
+    let e_lax: Expression = Expression.parse_mode("Apache/ MIT", ParseMode.lax())?
+    assert e_lax.evaluate { req => exact(req, "MIT") }
+    assert e_lax.evaluate { req => exact(req, "Apache-2.0") }
+    assert !e_lax.evaluate { req => exact(req, "ISC") }
+
+    let e_and: Expression = Expression.parse("Apache-2.0 AND MIT")?
+    assert !e_and.evaluate { req => exact(req, "MIT") }
+    assert !e_and.evaluate { req => exact(req, "Apache-2.0") }
+    assert !e_and.evaluate { req => exact(req, "ISC") }
+    assert e_and.evaluate { req => exact(req, "MIT") || exact(req, "Apache-2.0") }
+    let fail_and = e_and.evaluate_with_failures { req => exact(req, "MIT") }
+    assert fail_and == Result.Err([req_of("Apache-2.0")])
+
+    // Precedence: MIT OR (Apache-2.0 AND BSD-2-Clause)
+    let e_prec: Expression = Expression.parse("MIT OR Apache-2.0 AND BSD-2-Clause")?
+    assert e_prec.evaluate { req => exact(req, "MIT") || exact(req, "Apache-2.0") }
+    assert e_prec.evaluate { req => exact(req, "MIT") }
+    assert !e_prec.evaluate { req => exact(req, "BSD-2-Clause") }
+    assert !e_prec.evaluate { req => exact(req, "Apache-2.0") }
+    assert e_prec.evaluate { req => exact(req, "Apache-2.0") || exact(req, "BSD-2-Clause") }
+}
+
+test "eval: complex, leading, trailing, middle, and excessive parentheses" {
+    let c1: Expression = Expression.parse("(MIT AND (LGPL-2.1-or-later OR BSD-3-Clause))")?
+    assert !c1.evaluate { req => exact(req, "Apache-2.0") }
+    assert !c1.evaluate { req => exact(req, "MIT") }
+    assert c1.evaluate { req => exact(req, "MIT") || exact(req, "BSD-3-Clause") }
+    assert c1.evaluate { req => exact(req, "MIT") || exact(req, "LGPL-2.1-or-later") }
+
+    let leading: Expression = Expression.parse("((Apache-2.0 WITH LLVM-exception) OR Apache-2.0) AND OpenSSL OR MIT")?
+    assert leading.evaluate { req => exact(req, "MIT") }
+    assert !leading.evaluate { req => exact(req, "Apache-2.0") }
+    assert leading.evaluate { req => exact(req, "Apache-2.0") || exact(req, "MIT") }
+    assert leading.evaluate { req => exact(req, "Apache-2.0") || exact(req, "OpenSSL") }
+
+    let trailing: Expression = Expression.parse("Apache-2.0 WITH LLVM-exception OR Apache-2.0 AND (OpenSSL OR MIT)")?
+    assert !trailing.evaluate { req => exact(req, "MIT") }
+    assert trailing.evaluate { req => exact(req, "Apache-2.0 WITH LLVM-exception") || exact(req, "OpenSSL") }
+    assert trailing.evaluate { req => exact(req, "Apache-2.0") || exact(req, "MIT") }
+    assert !trailing.evaluate { req => exact(req, "MIT") || exact(req, "OpenSSL") }
+
+    let middle: Expression = Expression.parse("Apache-2.0 WITH LLVM-exception OR (Apache-2.0 AND OpenSSL) OR MIT")?
+    assert middle.evaluate { req => exact(req, "MIT") }
+    assert middle.evaluate { req => exact(req, "Apache-2.0 WITH LLVM-exception") }
+    assert !middle.evaluate { req => exact(req, "Apache-2.0") }
+    assert middle.evaluate { req => exact(req, "Apache-2.0") || exact(req, "OpenSSL") }
+
+    let excessive: Expression = Expression.parse("((((Apache-2.0 WITH LLVM-exception) OR (Apache-2.0)) AND (OpenSSL)) OR (MIT))")?
+    assert excessive.evaluate { req => exact(req, "MIT") }
+    assert !excessive.evaluate { req => exact(req, "Apache-2.0 WITH LLVM-exception") }
+    assert !excessive.evaluate { req => exact(req, "Apache-2.0") }
+    assert excessive.evaluate { req => exact(req, "Apache-2.0") || exact(req, "OpenSSL") }
+}
+
+test "eval: OSI, FSF, and copyleft boolean expression semantics" {
+    // Borceux: neither; MIT: both; BitTorrent-1.1: FSF only
+    let mix: Expression = Expression.parse("Borceux OR MIT AND BitTorrent-1.1")?
+    assert !mix.is_osi_approved()
+    assert mix.is_fsf_libre()
+    assert mix.is_fsf_free_libre()
+    assert !mix.is_copyleft()
+
+    assert Expression.parse("MIT OR Apache-2.0")?.is_osi_approved()
+    assert Expression.parse("MIT OR LicenseRef-Proprietary")?.is_osi_approved()
+    assert !Expression.parse("MIT AND LicenseRef-Proprietary")?.is_osi_approved()
+    assert Expression.parse("X11")?.is_fsf_libre()
+    assert !Expression.parse("X11")?.is_osi_approved()
+    assert !Expression.parse("Adobe-2006")?.is_osi_approved()
+    assert !Expression.parse("Adobe-2006")?.is_fsf_libre()
+
+    // Copyleft De Morgan semantics:
+    assert Expression.parse("GPL-3.0-only")?.is_copyleft()
+    assert !Expression.parse("MIT")?.is_copyleft()
+    assert !Expression.parse("MIT OR GPL-3.0-only")?.is_copyleft()
+    assert Expression.parse("MIT AND GPL-3.0-only")?.is_copyleft()
+    assert Expression.parse("GPL-2.0-only OR GPL-3.0-only")?.is_copyleft()
+    assert !Expression.parse("Apache-2.0 AND (MIT OR LGPL-3.0-only)")?.is_copyleft()
+    assert Expression.parse("Apache-2.0 AND (MPL-2.0 OR LGPL-3.0-only)")?.is_copyleft()
+}
+
+test "eval: or_later for CC, BSD, LPPL, LGPL, GFDL, NOASSERTION, and many ANDs" {
+    let cc: Expression = Expression.parse("CC-BY-NC-ND-2.5+")?
+    assert !cc.evaluate { req => exact(req, "CC-BY-NC-1.0") }
+    assert !cc.evaluate { req => exact(req, "CC-BY-NC-4.0") }
+    assert !cc.evaluate { req => exact(req, "CC-BY-NC-ND-1.0") }
+    assert !cc.evaluate { req => exact(req, "CC-BY-NC-ND-2.0") }
+    assert cc.evaluate { req => exact(req, "CC-BY-NC-ND-2.5") }
+    assert cc.evaluate { req => exact(req, "CC-BY-NC-ND-3.0") }
+    assert cc.evaluate { req => exact(req, "CC-BY-NC-ND-4.0") }
+    assert !cc.evaluate { req => exact(req, "CC-BY-NC-SA-1.0") }
+    assert !cc.evaluate { req => exact(req, "CC-BY-NC-SA-4.0") }
+
+    let lgpl: Expression = Expression.parse("LGPL-2.1-only")?
+    assert !lgpl.evaluate { req => exact(req, "LGPL-2.0") }
+    assert !lgpl.evaluate { req => exact(req, "LGPL-2.1") }
+    assert lgpl.evaluate { req => exact(req, "LGPL-2.1-only") }
+    assert !lgpl.evaluate { req => exact(req, "LGPL-3.0") }
+
+    assert (try Expression.parse("GPL-2.0+")).is_err()
+    assert (try Expression.parse_mode("GPL-2.0+", ParseMode.lax())).is_ok()
+
+    let bsd: Expression = Expression.parse("BSD-1-Clause+")?
+    assert bsd.evaluate { req => exact(req, "BSD-1-Clause") }
+    assert bsd.evaluate { req => exact(req, "BSD-2-Clause") }
+    assert bsd.evaluate { req => exact(req, "BSD-3-Clause") }
+    assert !bsd.evaluate { req => exact(req, "BSD-2-Clause-Darwin") }
+    assert !bsd.evaluate { req => exact(req, "BSD-2-Clause-pkgconf-disclaimer") }
+    assert !bsd.evaluate { req => exact(req, "BSD-3-Clause-flex") }
+
+    // LPPL alphabetic versions (1.0, 1.1, 1.2, 1.3a, 1.3c)
+    let lppl_10: Expression = Expression.parse("LPPL-1.0+")?
+    assert lppl_10.evaluate { req => exact(req, "LPPL-1.0") }
+    assert lppl_10.evaluate { req => exact(req, "LPPL-1.3a") }
+    assert lppl_10.evaluate { req => exact(req, "LPPL-1.3c") }
+
+    let lppl_13a: Expression = Expression.parse("LPPL-1.3a+")?
+    assert !lppl_13a.evaluate { req => exact(req, "LPPL-1.2") }
+    assert lppl_13a.evaluate { req => exact(req, "LPPL-1.3a") }
+    assert lppl_13a.evaluate { req => exact(req, "LPPL-1.3c") }
+
+    let lppl_13c: Expression = Expression.parse("LPPL-1.3c+")?
+    assert !lppl_13c.evaluate { req => exact(req, "LPPL-1.3a") }
+    assert lppl_13c.evaluate { req => exact(req, "LPPL-1.3c") }
+
+    // GFDL invariants + lax plus
+    let gfdl_lax: Expression = Expression.parse_mode("GFDL-1.1-invariants+", ParseMode.lax())?
+    assert gfdl_lax.evaluate { req => exact(req, "GFDL-1.1-invariants-or-later") }
+    assert !gfdl_lax.evaluate { req => exact(req, "GFDL-1.1") }
+    assert !gfdl_lax.evaluate { req => exact(req, "GFDL-1.2-invariants-or-later") }
+
+    // NOASSERTION
+    let noassert: Expression = Expression.parse("NOASSERTION AND OpenSSL")?
+    assert !noassert.evaluate { req => exact(req, "NOASSERTION") || exact(req, "MIT") }
+    assert noassert.evaluate { req => exact(req, "NOASSERTION") || exact(req, "OpenSSL") }
+
+    // Many ANDs
+    let many: Expression = Expression.parse("ISC AND OpenSSL AND MIT")?
+    assert !many.evaluate { req => exact(req, "OpenSSL") || exact(req, "MIT") }
+    assert many.evaluate { req => exact(req, "ISC") || exact(req, "OpenSSL") || exact(req, "MIT") }
+}
+
+test "eval: gpl_pedantic full 6x6 matrix (EmbarkStudios/spdx Licensee.satisfies)" {
+    let cols: Vec<str> = [
+        "GPL-1.0-only",
+        "GPL-1.0-or-later",
+        "GPL-2.0-only",
+        "GPL-2.0-or-later",
+        "GPL-3.0-only",
+        "GPL-3.0-or-later",
+    ]
+    for r in 0u64..cols.len() {
+        let lic: Licensee = Licensee.parse(cols[r])?
+        for c in 0u64..cols.len() {
+            let .Some(id) = license_id(cols[c]) else { assert false; return }
+            let req: LicenseReq = LicenseReq.from_id(id)
+            assert lic.satisfies(req) == (r == c)
+        }
+    }
+}
+
+test "LicenseReq.matches: GNU or-later, plus, non-GNU or-later, and exact exception matching" {
+    let gpl2_later = req_of("GPL-2.0-or-later")
+    let gpl2_only = req_of("GPL-2.0-only")
+    let gpl3_only = req_of("GPL-3.0-only")
+    let gpl3_later = req_of("GPL-3.0-or-later")
+    let gpl1_only = req_of("GPL-1.0-only")
+    let lgpl21_later = req_of("LGPL-2.1-or-later")
+    let lgpl3_only = req_of("LGPL-3.0-only")
+    let lgpl3_later = req_of("LGPL-3.0-or-later")
+    let agpl3_later = req_of("AGPL-3.0-or-later")
+    let agpl3_only = req_of("AGPL-3.0-only")
+
+    // GPL-2.0-or-later matches GPL-2.0-only, GPL-2.0-or-later, GPL-3.0-only, GPL-3.0-or-later; not GPL-1.0-only or LGPL-3.0-only
+    assert gpl2_later.matches(gpl2_only)
+    assert gpl2_later.matches(gpl2_later)
+    assert gpl2_later.matches(gpl3_only)
+    assert gpl2_later.matches(gpl3_later)
+    assert !gpl2_later.matches(gpl1_only)
+    assert !gpl2_later.matches(lgpl3_only)
+
+    // GPL-2.0+ (manually constructed deprecated GPL-2.0 with or_later=true OR parsed via LAX)
+    let .Some(gpl2_dep) = license_id("GPL-2.0") else { assert false; return }
+    let gpl2_plus = LicenseReq.from_id_or_later(gpl2_dep, true)
+    assert gpl2_plus.matches(gpl3_only)
+    assert gpl2_plus.matches(gpl3_later)
+    assert !gpl2_plus.matches(gpl1_only)
+
+    let gpl2_plus_parsed: Expression = Expression.parse_mode("GPL-2.0+", ParseMode.lax())?
+    let parsed_req = gpl2_plus_parsed.license_reqs()[0u64]
+    assert parsed_req.matches(gpl3_only)
+    assert parsed_req.matches(gpl3_later)
+
+    // GPL-2.0-only does NOT match GPL-3.0-only or GPL-2.0-or-later
+    assert gpl2_only.matches(gpl2_only)
+    assert !gpl2_only.matches(gpl3_only)
+    assert !gpl2_only.matches(gpl2_later)
+
+    // LGPL & AGPL & GFDL variants
+    assert lgpl21_later.matches(lgpl3_only)
+    assert lgpl21_later.matches(lgpl3_later)
+    assert !lgpl21_later.matches(gpl3_only)
+    assert agpl3_later.matches(agpl3_only)
+    assert req_of("GFDL-1.2-invariants-or-later").matches(req_of("GFDL-1.3-invariants-only"))
+    assert !req_of("GFDL-1.2-invariants-or-later").matches(req_of("GFDL-1.3-only"))
+
+    // Non-GNU +
+    let .Some(bsd2) = license_id("BSD-2-Clause") else { assert false; return }
+    let bsd2_plus = LicenseReq.from_id_or_later(bsd2, true)
+    assert bsd2_plus.matches(req_of("BSD-2-Clause"))
+    assert bsd2_plus.matches(req_of("BSD-3-Clause"))
+    assert !bsd2_plus.matches(req_of("BSD-1-Clause"))
+
+    // Exact exception validation
+    let .Some(classpath) = exception_id("Classpath-exception-2.0") else { assert false; return }
+    let .Some(llvm) = exception_id("LLVM-exception") else { assert false; return }
+    let gpl2_cp = LicenseReq.new(gpl2_later.license.clone(), .Some(AdditionItem.Spdx { id: classpath }))
+    let gpl3_cp = LicenseReq.new(gpl3_only.license.clone(), .Some(AdditionItem.Spdx { id: classpath }))
+    let gpl3_llvm = LicenseReq.new(gpl3_only.license.clone(), .Some(AdditionItem.Spdx { id: llvm }))
+    assert gpl2_cp.matches(gpl3_cp)
+    assert !gpl2_cp.matches(gpl3_only)
+    assert !gpl2_cp.matches(gpl3_llvm)
+    assert !gpl2_later.matches(gpl3_cp)
+
+    // Apache version upgrade and custom LicenseRef exact matching
+    let .Some(ap11) = license_id("Apache-1.1") else { assert false; return }
+    let .Some(ap20) = license_id("Apache-2.0") else { assert false; return }
+    assert LicenseReq.from_id_or_later(ap11, true).matches(LicenseReq.from_id(ap20))
+    assert !LicenseReq.from_id_or_later(ap20, true).matches(LicenseReq.from_id(ap11))
+    assert !LicenseReq.from_id(ap20).matches(LicenseReq.from_id_or_later(ap20, true))
+    assert !gpl3_later.matches(gpl2_only)
+
+    let lref_a = LicenseReq.new(LicenseItem.Other { lic_ref: LicenseRef { doc_ref: .None, lic_ref: "Foo" } }, .None)
+    let lref_b = LicenseReq.new(LicenseItem.Other { lic_ref: LicenseRef { doc_ref: .None, lic_ref: "Bar" } }, .None)
+    let lref_doc = LicenseReq.new(LicenseItem.Other { lic_ref: LicenseRef { doc_ref: .Some("D"), lic_ref: "Foo" } }, .None)
+    assert lref_a.matches(lref_a)
+    assert !lref_a.matches(lref_b)
+    assert !lref_a.matches(lref_doc)
+    assert !lref_a.matches(req_of("MIT"))
+}
+
+test "minimize: vanilla priority, unminimizable, complicated, unsatisfied, and >64 limit" {
+    let or_expr: Expression = Expression.parse("Apache-2.0 OR MIT")?
+    let acc1: Vec<Licensee> = [Licensee.parse("Apache-2.0")?, Licensee.parse("MIT")?]
+    assert or_expr.minimized_requirements(acc1.view_of())? == [req_of("Apache-2.0")]
+
+    let acc2: Vec<Licensee> = [Licensee.parse("MIT")?, Licensee.parse("Apache-2.0")?]
+    assert or_expr.minimized_requirements(acc2.view_of())? == [req_of("MIT")]
+
+    let and_expr: Expression = Expression.parse("ISC AND OpenSSL AND MIT")?
+    let acc3: Vec<Licensee> = [
+        Licensee.parse("Apache-2.0")?,
+        Licensee.parse("ISC")?,
+        Licensee.parse("OpenSSL")?,
+        Licensee.parse("MIT")?,
+    ]
+    assert and_expr.minimized_requirements(acc3.view_of())? == [req_of("ISC"), req_of("OpenSSL"), req_of("MIT")]
+
+    let comp: Expression = Expression.parse("ISC AND OpenSSL AND (MIT OR Apache-2.0)")?
+    assert comp.minimized_requirements(acc3.view_of())? == [req_of("Apache-2.0"), req_of("ISC"), req_of("OpenSSL")]
+
+    let acc4: Vec<Licensee> = [
+        Licensee.parse("MIT")?,
+        Licensee.parse("Apache-2.0")?,
+        Licensee.parse("ISC")?,
+        Licensee.parse("OpenSSL")?,
+    ]
+    assert comp.minimized_requirements(acc4.view_of())? == [req_of("MIT"), req_of("ISC"), req_of("OpenSSL")]
+
+    let unsat: Vec<Licensee> = [Licensee.parse("BSD-3-Clause")?]
+    let err_unsat: Result<Vec<LicenseReq>, MinimizeError> = try or_expr.minimized_requirements(unsat.view_of())
+    assert err_unsat == Result.Err(MinimizeError.RequirementsUnmet)
+
+    // 65 distinct non-GNU licenses joined by AND triggers TooManyRequirements(65)
+    let expr_str: str = ""
+    let many_lics: Vec<Licensee> = Vec.with_capacity<Licensee>(65u64)
+    for i in 0u64..license_count() {
+        let .Some(id) = license_at(i) else { break }
+        if !id.is_gnu() {
+            if !many_lics.is_empty() {
+                expr_str.push(" AND ")
+            }
+            expr_str.push(id.name())
+            many_lics.push(Licensee.parse_mode(id.name(), ParseMode.lax())?)
+            if many_lics.len() >= 65u64 {
+                break
+            }
+        }
+    }
+    let big_expr: Expression = Expression.parse_mode(expr_str, ParseMode.lax())?
+    let err_big: Result<Vec<LicenseReq>, MinimizeError> = try big_expr.minimized_requirements(many_lics.view_of())
+    assert err_big == Result.Err(MinimizeError.TooManyRequirements { count: 65u64 })
+}
+
+priv fn bad_req(s: str) -> LicenseReq {
+    LicenseReq.new(
+        LicenseItem.Other { lic_ref: LicenseRef { doc_ref: .None, lic_ref: s.clone() } },
+        .None,
+    )
+}
+
+test "eval: handles_unknown mode treats unrecognized identifiers as LicenseRef/AdditionRef" {
+    let mode: ParseMode = ParseMode {
+        allow_slash_as_or_operator: false,
+        allow_imprecise_license_names: false,
+        allow_postfix_plus_on_gpl: false,
+        allow_deprecated: false,
+        allow_unknown: true,
+    }
+
+    assert Expression.parse_mode("sigh", mode)?.license_reqs() == [bad_req("sigh")]
+    assert Expression.parse_mode("bad or MIT", mode)?.license_reqs() == [bad_req("bad"), req_of("MIT")]
+    assert Expression.parse_mode("(bad and Apache-2.0) or superbad", mode)?.license_reqs() == [
+        bad_req("bad"),
+        req_of("Apache-2.0"),
+        bad_req("superbad"),
+    ]
+    let exc_reqs = Expression.parse_mode("terrible and (Apache-2.0 with even-worse or superbad)", mode)?.license_reqs()
+    let .Some(apache_id) = license_id("Apache-2.0") else { assert false; return }
+    assert exc_reqs == [
+        bad_req("terrible"),
+        LicenseReq.new(
+            LicenseItem.Spdx { id: apache_id, or_later: false },
+            .Some(AdditionItem.Other { add_ref: AdditionRef { doc_ref: .None, add_ref: "even-worse" } }),
+        ),
+        bad_req("superbad"),
+    ]
+}
+
+test "eval: deep right-nested parentheses (> 64 stack depth) seamlessly use dynamic fallback" {
+    // Build `MIT AND (MIT AND (MIT AND ... (Apache-2.0)...))` with depth 72
+    let s: str = ""
+    let depth: u64 = 72u64
+    for _ in 0u64..depth {
+        s.push("MIT AND (")
+    }
+    s.push("Apache-2.0")
+    for _ in 0u64..depth {
+        s.push(")")
+    }
+    let e: Expression = Expression.parse(s)?
+    assert e.evaluate { req => exact(req, "MIT") || exact(req, "Apache-2.0") }
+    assert !e.evaluate { req => exact(req, "MIT") }
+    let f = e.evaluate_with_failures { req => exact(req, "MIT") }
+    assert f == Result.Err([req_of("Apache-2.0")])
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_eval_hot_path(
+    expr: Expression,
+    accepted: [Licensee],
+    req_gpl2: LicenseReq,
+    req_gpl3: LicenseReq,
+    lic_apache: Licensee,
+    req_apache_plus: LicenseReq,
+) -> bool {
+    let ok1: bool = expr.evaluate { req =>
+        match req.license.id() {
+            .Some(id) => id.is_osi_approved(),
+            .None => false,
+        }
+    }
+    let ok2: bool = expr.is_osi_approved()
+    let ok3: bool = expr.is_fsf_libre()
+    let ok4: bool = !expr.is_copyleft()
+    let ok5: bool = expr.satisfies(accepted)
+    let ok6: bool = req_gpl2.matches(req_gpl3)
+    let ok7: bool = lic_apache.satisfies(req_apache_plus)
+    ok1 && ok2 && ok3 && ok4 && ok5 && ok6 && ok7
+}
+
+test "zero heap allocations in Expression.evaluate, OSI/FSF/copyleft, satisfies, and LicenseReq.matches" {
+    let expr: Expression = Expression.parse("(Apache-2.0 WITH LLVM-exception OR Apache-2.0) AND (MIT OR BSD-3-Clause)")?
+    let accepted: Vec<Licensee> = [
+        must_licensee("Apache-2.0"),
+        must_licensee("MIT"),
+    ]
+    let req_gpl2 = req_of("GPL-2.0-or-later")
+    let req_gpl3 = req_of("GPL-3.0-only")
+    let lic_apache = must_licensee("Apache-2.0")
+    let .Some(apache_id) = license_id("Apache-2.0") else { assert false; return }
+    let req_apache_plus = LicenseReq.from_id_or_later(apache_id, true)
+
+    assert zero_alloc_eval_hot_path(
+        expr,
+        accepted.view_of(),
+        req_gpl2,
+        req_gpl3,
+        lic_apache,
+        req_apache_plus,
+    )
+}

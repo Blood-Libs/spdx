@@ -1,0 +1,433 @@
+/// SPDX Annex IV lexer and `ParseMode` configuration (`STRICT`, `LAX`, and granular flags).
+namespace spdx
+
+/// Configuration controlling how strictly SPDX license expressions are lexed and parsed.
+@derive(Copy, Eq, Show)
+pub struct ParseMode {
+    /// Allow `/` as a synonym for `OR` without requiring surrounding whitespace.
+    pub allow_slash_as_or_operator: bool = false
+    /// Allow imprecise legacy license names (e.g. `apache2`, `simplified bsd license`, case-folded names).
+    pub allow_imprecise_license_names: bool = false
+    /// Allow postfix `+` on GNU licenses (converting `GPL-2.0+` -> `GPL-2.0-or-later`).
+    pub allow_postfix_plus_on_gpl: bool = false
+    /// Allow deprecated SPDX license and exception identifiers.
+    pub allow_deprecated: bool = false
+    /// Treat unrecognized license/exception terms as `LicenseRef`/`AdditionRef` instead of failing.
+    pub allow_unknown: bool = false
+}
+
+/// Strict SPDX 2.3/3.0 specification-compliant parsing mode.
+pub const PARSE_MODE_STRICT: ParseMode = ParseMode {
+    allow_slash_as_or_operator: false,
+    allow_imprecise_license_names: false,
+    allow_postfix_plus_on_gpl: false,
+    allow_deprecated: false,
+    allow_unknown: false,
+}
+
+/// Permissive compatibility mode (crates.io / legacy ecosystems): allows `/`, imprecise names, GNU `+`, and deprecated IDs.
+pub const PARSE_MODE_LAX: ParseMode = ParseMode {
+    allow_slash_as_or_operator: true,
+    allow_imprecise_license_names: true,
+    allow_postfix_plus_on_gpl: true,
+    allow_deprecated: true,
+    allow_unknown: false,
+}
+
+/// Strict mode extended to allow imprecise legacy license names.
+pub const PARSE_MODE_ALLOW_IMPRECISE_LICENSES: ParseMode = ParseMode {
+    allow_slash_as_or_operator: false,
+    allow_imprecise_license_names: true,
+    allow_postfix_plus_on_gpl: false,
+    allow_deprecated: false,
+    allow_unknown: false,
+}
+
+/// Strict mode extended to allow postfix `+` on GNU licenses.
+pub const PARSE_MODE_ALLOW_POSTFIX_PLUS_ON_GPLS: ParseMode = ParseMode {
+    allow_slash_as_or_operator: false,
+    allow_imprecise_license_names: false,
+    allow_postfix_plus_on_gpl: true,
+    allow_deprecated: false,
+    allow_unknown: false,
+}
+
+/// Return strict SPDX 2.3/3.0 parsing mode.
+@inline
+pub fn ParseMode.strict() -> ParseMode {
+    PARSE_MODE_STRICT
+}
+
+/// Return lax compatibility parsing mode.
+@inline
+pub fn ParseMode.lax() -> ParseMode {
+    PARSE_MODE_LAX
+}
+
+/// Return strict mode with `allow_imprecise_license_names: true`.
+@inline
+pub fn ParseMode.allow_imprecise_licenses() -> ParseMode {
+    PARSE_MODE_ALLOW_IMPRECISE_LICENSES
+}
+
+/// Return strict mode with `allow_postfix_plus_on_gpl: true`.
+@inline
+pub fn ParseMode.allow_postfix_plus_on_gpls() -> ParseMode {
+    PARSE_MODE_ALLOW_POSTFIX_PLUS_ON_GPLS
+}
+
+/// A single lexical token from an SPDX license expression.
+@derive(Eq, Show)
+pub enum Token {
+    /// Recognized SPDX license identifier.
+    Spdx { pub id: LicenseId }
+    /// `LicenseRef-<id>` (with optional `DocumentRef-<doc>:`).
+    LicenseRef { pub doc_ref: Option<str>, pub lic_ref: str }
+    /// Recognized SPDX exception identifier.
+    Exception { pub id: ExceptionId }
+    /// `AdditionRef-<id>` (with optional `DocumentRef-<doc>:`).
+    AdditionRef { pub doc_ref: Option<str>, pub add_ref: str }
+    /// Unknown identifier permitted when `ParseMode.allow_unknown` is enabled.
+    Unknown { pub text: str }
+    /// Postfix `+` (`or-later`) operator.
+    Plus
+    /// Opening parenthesis `(`.
+    OpenParen
+    /// Closing parenthesis `)`.
+    CloseParen
+    /// `WITH` operator.
+    With
+    /// `AND` operator.
+    And
+    /// `OR` operator.
+    Or
+}
+
+/// A lexed token together with its byte `Span` in the original expression string.
+@derive(Eq, Show)
+pub struct LexerToken {
+    /// The token produced by the lexer.
+    pub token: Token
+    /// Byte span `[start, end)` in the input expression.
+    pub span: Span
+}
+
+/// Stateful SPDX lexer over a UTF-8 string.
+pub struct Lexer {
+    priv original: str
+    priv offset: u64
+    priv mode: ParseMode
+}
+
+/// Create a lexer in `ParseMode.strict()`.
+pub fn Lexer.new(text: str) -> Lexer {
+    Lexer {
+        original: text.clone(),
+        offset: 0u64,
+        mode: ParseMode.strict(),
+    }
+}
+
+/// Create a lexer with an explicit `ParseMode`.
+pub fn Lexer.new_mode(text: str, mode: ParseMode) -> Lexer {
+    Lexer {
+        original: text.clone(),
+        offset: 0u64,
+        mode,
+    }
+}
+
+/// Return the current byte offset within the input string.
+@inline
+pub fn Lexer.offset(l: Lexer) -> u64 {
+    l.offset
+}
+
+/// Tokenize the entire remaining input into a `Vec<LexerToken>`.
+pub fn Lexer.tokenize(mut l: Lexer) -> Vec<LexerToken> fails { ParseError } {
+    let out: Vec<LexerToken> = Vec.new<LexerToken>()
+    while true {
+        let next_tok: Option<LexerToken> = l.next()?
+        match move next_tok {
+            .Some(tok) => out.push(move tok),
+            .None => break,
+        }
+    }
+    out
+}
+
+/// Check if an ASCII byte is a valid SPDX `idstring` character (`[A-Za-z0-9.-]`).
+@inline
+priv fn is_ref_byte(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8)
+        || (b >= 65u8 && b <= 90u8)
+        || (b >= 97u8 && b <= 122u8)
+        || b == 45u8
+        || b == 46u8
+}
+
+/// Check if an ASCII byte is part of a general text token (`[A-Za-z0-9.-:]`).
+@inline
+priv fn is_text_token_byte(b: u8) -> bool {
+    is_ref_byte(b) || b == 58u8
+}
+
+/// Check whether a Unicode scalar is whitespace (matching Rust `char::is_whitespace`).
+@inline
+priv fn is_unicode_whitespace(c: u32) -> bool {
+    if c < 128u32 {
+        return c == 32u32 || (c >= 9u32 && c <= 13u32)
+    }
+    c == 0x0085u32
+        || c == 0x00A0u32
+        || c == 0x1680u32
+        || (c >= 0x2000u32 && c <= 0x200Au32)
+        || c == 0x2028u32
+        || c == 0x2029u32
+        || c == 0x202Fu32
+        || c == 0x205Fu32
+        || c == 0x3000u32
+}
+
+/// Return how many leading whitespace bytes begin at `start` in `s`.
+priv fn skip_whitespace_len(s: str, start: u64) -> u64 {
+    let bytes: [u8] = s
+    let n: u64 = bytes.len
+    let i: u64 = start
+    while i < n {
+        let b: u8 = bytes[i]
+        if b < 128u8 {
+            if b == 32u8 || (b >= 9u8 && b <= 13u8) {
+                i += 1u64
+            } else {
+                break
+            }
+        } else {
+            let dec: std.text.Decoded = std.text.decode_char(s, i)
+            if is_unicode_whitespace(dec.c) {
+                i += dec.len
+            } else {
+                break
+            }
+        }
+    }
+    i - start
+}
+
+/// Validate that every byte in `b` satisfies `[A-Za-z0-9.-]+` (non-empty).
+@inline
+priv fn is_valid_idstring(b: [u8]) -> bool {
+    if b.len == 0u64 { return false }
+    for i in 0u64..b.len {
+        if !is_ref_byte(b[i]) {
+            return false
+        }
+    }
+    true
+}
+
+/// Find the byte offset of the first `:` in `b`, or `b.len` if absent.
+@inline
+priv fn find_colon(b: [u8]) -> u64 {
+    for i in 0u64..b.len {
+        if b[i] == 58u8 {
+            return i
+        }
+    }
+    b.len
+}
+
+/// Parse a ref token (`DocumentRef-...:LicenseRef-...`, `LicenseRef-...`, `DocumentRef-...:AdditionRef-...`, `AdditionRef-...`).
+/// Returns `.Some(token)` if valid, or fails with `ParseErrorReason.InvalidLicenseRef` if it has a ref prefix but violates SPDX Annex IV syntax.
+priv fn try_parse_ref_token(original: str, tok_str: view str, span: Span) -> Option<Token> fails { ParseError } {
+    let m: [u8] = tok_str
+    let has_doc: bool = bytes_starts_with(m, "DocumentRef-")
+    let has_lic: bool = bytes_starts_with(m, "LicenseRef-")
+    let has_add: bool = bytes_starts_with(m, "AdditionRef-")
+    if !has_doc && !has_lic && !has_add {
+        return .None
+    }
+
+    if has_doc {
+        let colon: u64 = find_colon(m)
+        if colon >= m.len {
+            fail ParseError.new(original.clone(), span, ParseErrorReason.InvalidLicenseRef)
+        }
+        let doc_part: [u8] = m[12u64..colon]
+        let rest: [u8] = m[colon + 1u64..m.len]
+        if !is_valid_idstring(doc_part) {
+            fail ParseError.new(original.clone(), span, ParseErrorReason.InvalidLicenseRef)
+        }
+        if bytes_starts_with(rest, "LicenseRef-") {
+            let lic_part: [u8] = rest[11u64..rest.len]
+            if !is_valid_idstring(lic_part) {
+                fail ParseError.new(original.clone(), span, ParseErrorReason.InvalidLicenseRef)
+            }
+            return .Some(Token.LicenseRef {
+                doc_ref: .Some(tok_str[12u64..colon].clone()),
+                lic_ref: tok_str[colon + 12u64..m.len].clone(),
+            })
+        }
+        if bytes_starts_with(rest, "AdditionRef-") {
+            let add_part: [u8] = rest[12u64..rest.len]
+            if !is_valid_idstring(add_part) {
+                fail ParseError.new(original.clone(), span, ParseErrorReason.InvalidLicenseRef)
+            }
+            return .Some(Token.AdditionRef {
+                doc_ref: .Some(tok_str[12u64..colon].clone()),
+                add_ref: tok_str[colon + 13u64..m.len].clone(),
+            })
+        }
+        fail ParseError.new(original.clone(), span, ParseErrorReason.InvalidLicenseRef)
+    }
+
+    if has_lic {
+        let lic_part: [u8] = m[11u64..m.len]
+        if !is_valid_idstring(lic_part) {
+            fail ParseError.new(original.clone(), span, ParseErrorReason.InvalidLicenseRef)
+        }
+        return .Some(Token.LicenseRef {
+            doc_ref: .None,
+            lic_ref: tok_str[11u64..m.len].clone(),
+        })
+    }
+
+    // has_add
+    let add_part: [u8] = m[12u64..m.len]
+    if !is_valid_idstring(add_part) {
+        fail ParseError.new(original.clone(), span, ParseErrorReason.InvalidLicenseRef)
+    }
+    .Some(Token.AdditionRef {
+        doc_ref: .None,
+        add_ref: tok_str[12u64..m.len].clone(),
+    })
+}
+
+/// Produce the next token from `l`, `.None` at EOF, or fail with `ParseError`.
+pub fn Lexer.next(mut l: Lexer) -> Option<LexerToken> fails { ParseError } {
+    let ws_len: u64 = skip_whitespace_len(l.original, l.offset)
+    l.offset += ws_len
+
+    let total: u64 = l.original.len()
+    if l.offset >= total {
+        return .None
+    }
+
+    let bytes: [u8] = l.original
+    let start: u64 = l.offset
+    let first: u8 = bytes[start]
+
+    // '+' must not be preceded by whitespace per SPDX spec.
+    if first == 43u8 {
+        if ws_len == 0u64 {
+            l.offset = start + 1u64
+            return .Some(LexerToken { token: Token.Plus, span: Span.new(start, l.offset) })
+        }
+        fail ParseError.new(
+            l.original.clone(),
+            Span.new(start - ws_len, start),
+            ParseErrorReason.SeparatedPlus,
+        )
+    }
+
+    if first == 40u8 {
+        l.offset = start + 1u64
+        return .Some(LexerToken { token: Token.OpenParen, span: Span.new(start, l.offset) })
+    }
+
+    if first == 41u8 {
+        l.offset = start + 1u64
+        return .Some(LexerToken { token: Token.CloseParen, span: Span.new(start, l.offset) })
+    }
+
+    if first == 47u8 && l.mode.allow_slash_as_or_operator {
+        l.offset = start + 1u64
+        return .Some(LexerToken { token: Token.Or, span: Span.new(start, l.offset) })
+    }
+
+    // Scan maximal ASCII text token `[-a-zA-Z0-9.:]+`.
+    let end: u64 = start
+    while end < total && is_text_token_byte(bytes[end]) {
+        end += 1u64
+    }
+
+    if end == start {
+        fail ParseError.new(
+            l.original.clone(),
+            Span.new(start, total),
+            ParseErrorReason.InvalidCharacters,
+        )
+    }
+
+    let m_bytes: [u8] = bytes[start..end]
+    let m_len: u64 = end - start
+
+    if eq_bytes_ci(m_bytes, "AND") {
+        l.offset = end
+        return .Some(LexerToken { token: Token.And, span: Span.new(start, end) })
+    }
+    if eq_bytes_ci(m_bytes, "OR") {
+        l.offset = end
+        return .Some(LexerToken { token: Token.Or, span: Span.new(start, end) })
+    }
+    if eq_bytes_ci(m_bytes, "WITH") {
+        l.offset = end
+        return .Some(LexerToken { token: Token.With, span: Span.new(start, end) })
+    }
+
+    if license_id_bytes(m_bytes) is .Some(lic_id) {
+        l.offset = end
+        return .Some(LexerToken { token: Token.Spdx { id: lic_id }, span: Span.new(start, end) })
+    }
+
+    if exception_id_bytes(m_bytes) is .Some(exc_id) {
+        l.offset = end
+        return .Some(LexerToken { token: Token.Exception { id: exc_id }, span: Span.new(start, end) })
+    }
+
+    let tok_view: view str = l.original[start..end]
+    let ref_opt: Option<Token> = try_parse_ref_token(l.original, tok_view, Span.new(start, end))?
+    if ref_opt is .Some(ref_tok) {
+        l.offset = end
+        return .Some(LexerToken { token: ref_tok, span: Span.new(start, end) })
+    }
+
+    if l.mode.allow_imprecise_license_names {
+        // Prefer full-token case-insensitive SPDX match when non-deprecated-GNU (e.g. `apache-2.0`, `bsd-3-clause`, `mit`).
+        if license_id_ignore_case_bytes(m_bytes) is .Some(ci_id) {
+            if !(ci_id.is_gnu() && ci_id.is_deprecated()) {
+                l.offset = end
+                return .Some(LexerToken { token: Token.Spdx { id: ci_id }, span: Span.new(start, end) })
+            }
+        }
+        // Check multi-word / legacy imprecise aliases (e.g. `simplified bsd license`, `gpl-3.0`, `gpl v2`, `apache`).
+        if imprecise_license_id_bytes(bytes[start..total]) is .Some(pair) {
+            let imp_id: LicenseId = pair.0
+            let imp_len: u64 = pair.1
+            l.offset = start + imp_len
+            return .Some(LexerToken { token: Token.Spdx { id: imp_id }, span: Span.new(start, l.offset) })
+        }
+        // Fallback to case-insensitive deprecated GNU license or exception match.
+        if license_id_ignore_case_bytes(m_bytes) is .Some(ci_dep_id) {
+            l.offset = end
+            return .Some(LexerToken { token: Token.Spdx { id: ci_dep_id }, span: Span.new(start, end) })
+        }
+        if exception_id_ignore_case_bytes(m_bytes) is .Some(ci_exc) {
+            l.offset = end
+            return .Some(LexerToken { token: Token.Exception { id: ci_exc }, span: Span.new(start, end) })
+        }
+    }
+
+    if l.mode.allow_unknown {
+        let unknown_text: str = l.original[start..end].clone()
+        l.offset = end
+        return .Some(LexerToken { token: Token.Unknown { text: unknown_text }, span: Span.new(start, end) })
+    }
+
+    let _ = m_len
+    fail ParseError.new(
+        l.original.clone(),
+        Span.new(start, end),
+        ParseErrorReason.UnknownTerm,
+    )
+}

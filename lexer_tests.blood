@@ -1,0 +1,167 @@
+/// Lexer conformance tests ported from `EmbarkStudios/spdx/tests/lexer.rs` plus span, ref validation, and mode checks.
+namespace spdx
+
+priv fn must_lic(name: str) -> LicenseId {
+    match license_id(name) {
+        .Some(id) => id,
+        .None => LicenseId { idx: 0u16 },
+    }
+}
+
+priv fn must_exc(name: str) -> ExceptionId {
+    match exception_id(name) {
+        .Some(id) => id,
+        .None => ExceptionId { idx: 0u16 },
+    }
+}
+
+priv fn lex_tokens(text: str, mode: ParseMode) -> Vec<Token> fails { ParseError } {
+    let l: Lexer = Lexer.new_mode(text, mode)
+    let raw: Vec<LexerToken> = l.tokenize()?
+    let out: Vec<Token> = Vec.with_capacity<Token>(raw.len())
+    for lt in move raw {
+        out.push(lt.token)
+    }
+    out
+}
+
+test "lexer: lexes all token kinds" {
+    let text = "MIT+ OR () Apache-2.0 WITH AND LicenseRef-World Classpath-exception-2.0 DocumentRef-Test:LicenseRef-Hello AdditionRef-add1 DocumentRef-add-doc:AdditionRef-add2"
+    let got: Vec<Token> = lex_tokens(text, ParseMode.strict())?
+    let expected: Vec<Token> = [
+        Token.Spdx { id: must_lic("MIT") },
+        Token.Plus,
+        Token.Or,
+        Token.OpenParen,
+        Token.CloseParen,
+        Token.Spdx { id: must_lic("Apache-2.0") },
+        Token.With,
+        Token.And,
+        Token.LicenseRef { doc_ref: .None, lic_ref: "World" },
+        Token.Exception { id: must_exc("Classpath-exception-2.0") },
+        Token.LicenseRef { doc_ref: .Some("Test"), lic_ref: "Hello" },
+        Token.AdditionRef { doc_ref: .None, add_ref: "add1" },
+        Token.AdditionRef { doc_ref: .Some("add-doc"), add_ref: "add2" },
+    ]
+    assert got == expected
+}
+
+test "lexer: single, OR, AND, WITH, exceptions, and complex expressions" {
+    assert lex_tokens("0BSD", ParseMode.strict())? == [Token.Spdx { id: must_lic("0BSD") }]
+    assert lex_tokens("Apache-2.0 OR MIT", ParseMode.strict())? == [
+        Token.Spdx { id: must_lic("Apache-2.0") },
+        Token.Or,
+        Token.Spdx { id: must_lic("MIT") },
+    ]
+    assert lex_tokens("Apache-2.0 WITH LLVM-exception", ParseMode.strict())? == [
+        Token.Spdx { id: must_lic("Apache-2.0") },
+        Token.With,
+        Token.Exception { id: must_exc("LLVM-exception") },
+    ]
+    assert lex_tokens("Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT", ParseMode.strict())? == [
+        Token.Spdx { id: must_lic("Apache-2.0") },
+        Token.With,
+        Token.Exception { id: must_exc("LLVM-exception") },
+        Token.Or,
+        Token.Spdx { id: must_lic("Apache-2.0") },
+        Token.Or,
+        Token.Spdx { id: must_lic("MIT") },
+    ]
+    assert lex_tokens("BSD-3-Clause AND Zlib", ParseMode.strict())? == [
+        Token.Spdx { id: must_lic("BSD-3-Clause") },
+        Token.And,
+        Token.Spdx { id: must_lic("Zlib") },
+    ]
+    assert lex_tokens("(Apache-2.0 WITH LLVM-exception) OR Apache-2.0 OR MIT", ParseMode.strict())? == [
+        Token.OpenParen,
+        Token.Spdx { id: must_lic("Apache-2.0") },
+        Token.With,
+        Token.Exception { id: must_exc("LLVM-exception") },
+        Token.CloseParen,
+        Token.Or,
+        Token.Spdx { id: must_lic("Apache-2.0") },
+        Token.Or,
+        Token.Spdx { id: must_lic("MIT") },
+    ]
+}
+
+test "lexer: strict fails with slash and reports exact span" {
+    let l: Lexer = Lexer.new("MIT/Apache-2.0")
+    let first = l.next()?
+    assert first == .Some(LexerToken {
+        token: Token.Spdx { id: must_lic("MIT") },
+        span: Span.new(0u64, 3u64),
+    })
+    let second: Result<Option<LexerToken>, ParseError> = try l.next()
+    assert second == Result.Err(ParseError.new(
+        "MIT/Apache-2.0",
+        Span.new(3u64, 14u64),
+        ParseErrorReason.InvalidCharacters,
+    ))
+}
+
+test "lexer: lax accepts slash, imprecise names, and case-folded identifiers" {
+    assert lex_tokens("MIT/Apache", ParseMode.lax())? == [
+        Token.Spdx { id: must_lic("MIT") },
+        Token.Or,
+        Token.Spdx { id: must_lic("Apache-2.0") },
+    ]
+    assert lex_tokens("gpl v2 / bsd 2-clause", ParseMode.lax())? == [
+        Token.Spdx { id: must_lic("GPL-2.0-only") },
+        Token.Or,
+        Token.Spdx { id: must_lic("BSD-2-Clause") },
+    ]
+    // Lexer preserves Plus after GPL-3.0-only; Expression transforms it to GPL-3.0-or-later.
+    assert lex_tokens("mit and gpl-3.0+", ParseMode.lax())? == [
+        Token.Spdx { id: must_lic("MIT") },
+        Token.And,
+        Token.Spdx { id: must_lic("GPL-3.0-only") },
+        Token.Plus,
+    ]
+    // Case-folded full SPDX identifiers and exceptions in LAX mode.
+    assert lex_tokens("apache-2.0 with llvm-exception or bsd-3-clause", ParseMode.lax())? == [
+        Token.Spdx { id: must_lic("Apache-2.0") },
+        Token.With,
+        Token.Exception { id: must_exc("LLVM-exception") },
+        Token.Or,
+        Token.Spdx { id: must_lic("BSD-3-Clause") },
+    ]
+}
+
+test "lexer: validates LicenseRef, DocumentRef, and AdditionRef charset strictly" {
+    let bad_refs: Vec<str> = [
+        "LicenseRef-",
+        "AdditionRef-",
+        "DocumentRef-doc",
+        "DocumentRef-:LicenseRef-x",
+        "DocumentRef-doc:LicenseRef-",
+        "DocumentRef-doc:AdditionRef-",
+        "DocumentRef-doc:Other-x",
+        "LicenseRef-a:b",
+        "AdditionRef-a:b",
+        "DocumentRef-a:LicenseRef-b:c",
+    ]
+    for s in bad_refs {
+        let r: Result<Vec<Token>, ParseError> = try lex_tokens(s, ParseMode.strict())
+        assert r is .Err(ParseError { reason: .InvalidLicenseRef, .. })
+    }
+
+    // Valid dot/hyphen/alnum refs succeed.
+    let valid: Vec<Token> = lex_tokens("DocumentRef-foo.1-bar:LicenseRef-my.Lic-2 WITH DocumentRef-d.1:AdditionRef-add.9-x", ParseMode.strict())?
+    assert valid == [
+        Token.LicenseRef { doc_ref: .Some("foo.1-bar"), lic_ref: "my.Lic-2" },
+        Token.With,
+        Token.AdditionRef { doc_ref: .Some("d.1"), add_ref: "add.9-x" },
+    ]
+}
+
+test "lexer: Unicode whitespace and exact spans" {
+    // U+00A0 (2-byte NBSP) between MIT and OR
+    let s = "MIT\u{a0}OR\tApache-2.0"
+    let l: Lexer = Lexer.new(s)
+    let toks: Vec<LexerToken> = l.tokenize()?
+    assert toks.len() == 3u64
+    assert toks[0u64].span == Span.new(0u64, 3u64)
+    assert toks[1u64].span == Span.new(5u64, 7u64)
+    assert toks[2u64].span == Span.new(8u64, 18u64)
+}

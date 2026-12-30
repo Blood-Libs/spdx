@@ -1,0 +1,630 @@
+/// SPDX License Expression parser (shunting-yard to compact linear RPN) and canonicalizer.
+namespace spdx
+
+/// Binary joining operator in an SPDX license expression (`AND` binds tighter than `OR`).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum Operator {
+    /// Conjunctive `AND` operator (both sub-expressions must be satisfied).
+    And
+    /// Disjunctive `OR` operator (either sub-expression may be satisfied).
+    Or
+}
+
+/// A license requirement leaf inside a parsed `Expression`, retaining its source `Span`.
+@derive(Show)
+pub struct ExpressionReq {
+    /// The parsed license requirement (license + optional `WITH` addition).
+    pub req: LicenseReq
+    /// Byte span in the original expression string.
+    pub span: Span
+}
+
+impl std.Eq for ExpressionReq {
+    @inline
+    fn eq(a: Self, b: Self) -> bool {
+        a.req == b.req
+    }
+}
+
+/// A single node in the linear postfix (RPN) expression buffer.
+@derive(Eq, Show)
+pub enum ExprNode {
+    /// A binary operator (`AND` or `OR`).
+    Op { pub op: Operator }
+    /// A license requirement leaf.
+    Req { pub req: ExpressionReq }
+}
+
+/// A syntactically and semantically validated SPDX license expression stored as compact linear RPN.
+pub struct Expression {
+    priv expr: Vec<ExprNode>
+    priv original: str
+}
+
+impl std.Eq for Expression {
+    fn eq(a: Self, b: Self) -> bool {
+        if a.expr.len() != b.expr.len() {
+            return false
+        }
+        for i in 0u64..a.expr.len() {
+            if a.expr[i] != b.expr[i] {
+                return false
+            }
+        }
+        true
+    }
+}
+
+impl std.Show for Expression {
+    fn show(e: Self, mut s: str) {
+        s.push(e.original)
+    }
+}
+
+/// Borrow the original un-canonicalized input string.
+@inline
+pub fn Expression.as_str(e: Expression) -> view str {
+    e.original
+}
+
+/// Clone the original input string.
+@inline
+pub fn Expression.to_str(e: Expression) -> str {
+    e.original.clone()
+}
+
+/// Borrow the linear postfix (RPN) node slice directly with zero allocation.
+@inline
+pub fn Expression.nodes(e: Expression) -> [ExprNode] {
+    e.expr.view_of()
+}
+
+/// Number of RPN nodes (requirements + binary operators) in `e`.
+@inline
+pub fn Expression.len(e: Expression) -> u64 {
+    e.expr.len()
+}
+
+/// Collect all `ExpressionReq` leaves in left-to-right order (excluding operators).
+pub fn Expression.requirements(e: Expression) -> Vec<ExpressionReq> {
+    let out: Vec<ExpressionReq> = Vec.new<ExpressionReq>()
+    for node in e.expr {
+        if node is .Req { req } {
+            out.push(req.clone())
+        }
+    }
+    out
+}
+
+/// Collect all `LicenseReq` leaves in left-to-right order (excluding spans and operators).
+pub fn Expression.license_reqs(e: Expression) -> Vec<LicenseReq> {
+    let out: Vec<LicenseReq> = Vec.new<LicenseReq>()
+    for node in e.expr {
+        if node is .Req { req } {
+            out.push(req.req.clone())
+        }
+    }
+    out
+}
+
+/// Render the postfix RPN representation (e.g. `"Apache-2.0 MIT OR"`), matching `EmbarkStudios/spdx` debug format.
+pub fn Expression.to_rpn_str(e: Expression) -> str {
+    let out: str = std.text.with_capacity(e.original.len() + 8u64)
+    for i in 0u64..e.expr.len() {
+        if i > 0u64 {
+            out.push(" ")
+        }
+        match e.expr[i] {
+            .Req { req } => out.push(req.req.to_str()),
+            .Op { op } => match op {
+                .And => out.push("AND"),
+                .Or => out.push("OR"),
+            },
+        }
+    }
+    out
+}
+
+/// Rendered sub-expression together with its top-level precedence (`1 = OR`, `2 = AND`, `3 = Atom`).
+priv struct CanonPart {
+    priv text: str
+    priv prec: u8
+}
+
+/// Reconstruct the minimal canonical SPDX expression string from the parsed RPN
+/// (uppercase operators, canonical license/exception IDs, minimal necessary parentheses).
+pub fn Expression.canonical(e: Expression) -> str {
+    let stack: Vec<CanonPart> = Vec.new<CanonPart>()
+    for node in e.expr {
+        match node {
+            .Req { req } => {
+                stack.push(CanonPart { text: req.req.to_str(), prec: 3u8 })
+            }
+            .Op { op } => {
+                let right: CanonPart = stack.pop() catch { NotFound {} => CanonPart { text: "", prec: 3u8 } }
+                let left: CanonPart = stack.pop() catch { NotFound {} => CanonPart { text: "", prec: 3u8 } }
+                let op_prec: u8 = match op {
+                    .And => 2u8,
+                    .Or => 1u8,
+                }
+                let op_str: str = match op {
+                    .And => " AND ",
+                    .Or => " OR ",
+                }
+                let wrap_left: bool = left.prec < op_prec
+                let wrap_right: bool = right.prec < op_prec
+                let out: str = std.text.with_capacity(left.text.len() + right.text.len() + 9u64)
+                if wrap_left { out.push("(") }
+                out.push(left.text)
+                if wrap_left { out.push(")") }
+                out.push(op_str)
+                if wrap_right { out.push("(") }
+                out.push(right.text)
+                if wrap_right { out.push(")") }
+                stack.push(CanonPart { text: out, prec: op_prec })
+            }
+        }
+    }
+    let top: CanonPart = stack.pop() catch { NotFound {} => CanonPart { text: "", prec: 3u8 } }
+    top.text
+}
+
+/// Internal operator stack item for shunting-yard parsing.
+@derive(Copy, Eq)
+priv enum StackOp {
+    And
+    Or
+    Open
+}
+
+/// Operator precedence for shunting-yard (`And = 2`, `Or = 1`, `Open = 0`).
+@inline
+priv fn stack_op_prec(op: StackOp) -> u8 {
+    match op {
+        .And => 2u8,
+        .Or => 1u8,
+        .Open => 0u8,
+    }
+}
+
+/// Operator token paired with its source span (for `UnclosedParens` diagnostics).
+@derive(Copy)
+priv struct OpAndSpan {
+    priv op: StackOp
+    priv span: Span
+}
+
+/// Compact discriminator tracking the kind of the previous token for grammar validation.
+@derive(Copy, Eq)
+priv enum LastKind {
+    None
+    Spdx
+    LicenseRef
+    Exception
+    AdditionRef
+    Unknown
+    Plus
+    OpenParen
+    CloseParen
+    With
+    And
+    Or
+}
+
+/// Build the exact `ParseError` for an unexpected token given the previous token kind.
+priv fn make_unexpected_err(original: str, last: LastKind, span: Span) -> ParseError {
+    let expected: Vec<str> = match last {
+        .None | .And | .Or | .OpenParen => ["<license>", "("],
+        .CloseParen => ["AND", "OR"],
+        .Exception | .AdditionRef => ["AND", "OR", ")"],
+        .Spdx | .Unknown => ["AND", "OR", "WITH", ")", "+"],
+        .LicenseRef | .Plus => ["AND", "OR", "WITH", ")"],
+        .With => ["<addition>"],
+    }
+    ParseError.new(original.clone(), span, ParseErrorReason.Unexpected { expected })
+}
+
+/// Parse and validate an SPDX expression in strict SPDX 2.3/3.0 mode.
+@inline
+pub fn Expression.parse(original: str) -> Expression fails { ParseError } {
+    Expression.parse_mode(original, ParseMode.strict())?
+}
+
+/// Parse and validate an SPDX expression using the specified `ParseMode`.
+pub fn Expression.parse_mode(original: str, mode: ParseMode) -> Expression fails { ParseError } {
+    let lexer: Lexer = Lexer.new_mode(original, mode)
+    let op_stack: Vec<OpAndSpan> = Vec.with_capacity<OpAndSpan>(8u64)
+    let expr_queue: Vec<ExprNode> = Vec.with_capacity<ExprNode>(8u64)
+    let last_kind: LastKind = LastKind.None
+
+    while true {
+        let lt_opt: Option<LexerToken> = lexer.next()?
+        let lt: LexerToken = match move lt_opt {
+            .Some(t) => t,
+            .None => break,
+        }
+        let span: Span = lt.span
+
+        match move lt.token {
+            .Spdx { id } => {
+                if !(last_kind is .None | .And | .Or | .OpenParen) {
+                    fail make_unexpected_err(original, last_kind, span)
+                }
+                if !mode.allow_deprecated && id.is_deprecated() {
+                    fail ParseError.new(original.clone(), span, ParseErrorReason.DeprecatedLicenseId)
+                }
+                expr_queue.push(ExprNode.Req {
+                    req: ExpressionReq {
+                        req: LicenseReq.from_id(id),
+                        span,
+                    },
+                })
+                last_kind = LastKind.Spdx
+            }
+            .LicenseRef { doc_ref, lic_ref } => {
+                if !(last_kind is .None | .And | .Or | .OpenParen) {
+                    fail make_unexpected_err(original, last_kind, span)
+                }
+                expr_queue.push(ExprNode.Req {
+                    req: ExpressionReq {
+                        req: LicenseReq {
+                            license: LicenseItem.Other { lic_ref: LicenseRef { doc_ref, lic_ref } },
+                            addition: .None,
+                        },
+                        span,
+                    },
+                })
+                last_kind = LastKind.LicenseRef
+            }
+            .Plus => {
+                if !(last_kind is .Spdx) {
+                    fail make_unexpected_err(original, last_kind, span)
+                }
+                let idx: u64 = expr_queue.len() - 1u64
+                let prev_node: ExprNode = expr_queue.pop() catch {
+                    NotFound {} => fail make_unexpected_err(original, last_kind, span)
+                }
+                let _ = idx
+                match move prev_node {
+                    .Req { req: ereq } => match move ereq.req.license {
+                        .Spdx { id, .. } => {
+                            if id.is_gnu() {
+                                if !mode.allow_postfix_plus_on_gpl {
+                                    fail ParseError.new(original.clone(), span, ParseErrorReason.GnuNoPlus)
+                                }
+                                let id_bytes: [u8] = LICENSE_NAMES[id.idx.to_u64()]
+                                if bytes_ends_with(id_bytes, "-or-later") {
+                                    fail ParseError.new(original.clone(), span, ParseErrorReason.GnuPlusWithSuffix)
+                                }
+                                let base_name: str = if bytes_ends_with(id_bytes, "-only") {
+                                    let id_name: view str = LICENSE_NAMES[id.idx.to_u64()]
+                                    id_name[0u64..id_bytes.len - 5u64].clone()
+                                } else {
+                                    id.name()
+                                }
+                                let next_id_opt: Option<LicenseId> = gnu_license_id(base_name, true)
+                                let next_id: LicenseId = match next_id_opt {
+                                    .Some(gid) => gid,
+                                    .None => fail ParseError.new(original.clone(), span, ParseErrorReason.UnknownLicense),
+                                }
+                                expr_queue.push(ExprNode.Req {
+                                    req: ExpressionReq {
+                                        req: LicenseReq {
+                                            license: LicenseItem.Spdx { id: next_id, or_later: false },
+                                            addition: ereq.req.addition,
+                                        },
+                                        span: Span.new(ereq.span.start, span.end),
+                                    },
+                                })
+                            } else {
+                                expr_queue.push(ExprNode.Req {
+                                    req: ExpressionReq {
+                                        req: LicenseReq {
+                                            license: LicenseItem.Spdx { id, or_later: true },
+                                            addition: ereq.req.addition,
+                                        },
+                                        span: Span.new(ereq.span.start, span.end),
+                                    },
+                                })
+                            }
+                        }
+                        .Other { .. } => fail make_unexpected_err(original, last_kind, span),
+                    },
+                    .Op { .. } => fail make_unexpected_err(original, last_kind, span),
+                }
+                last_kind = LastKind.Plus
+            }
+            .With => {
+                if !(last_kind is .Spdx | .LicenseRef | .Plus | .Unknown) {
+                    fail make_unexpected_err(original, last_kind, span)
+                }
+                last_kind = LastKind.With
+            }
+            .And => {
+                if !(last_kind is .Spdx | .LicenseRef | .CloseParen | .Exception | .AdditionRef | .Plus | .Unknown) {
+                    fail make_unexpected_err(original, last_kind, span)
+                }
+                let new_prec: u8 = stack_op_prec(StackOp.And)
+                while !op_stack.is_empty() {
+                    let top: OpAndSpan = op_stack[op_stack.len() - 1u64]
+                    if top.op is .Open || stack_op_prec(top.op) < new_prec {
+                        break
+                    }
+                    let popped: OpAndSpan = op_stack.pop() catch { NotFound {} => break }
+                    let bin_op: Operator = match popped.op {
+                        .And => Operator.And,
+                        .Or => Operator.Or,
+                        .Open => break,
+                    }
+                    expr_queue.push(ExprNode.Op { op: bin_op })
+                }
+                op_stack.push(OpAndSpan { op: StackOp.And, span })
+                last_kind = LastKind.And
+            }
+            .Or => {
+                if !(last_kind is .Spdx | .LicenseRef | .CloseParen | .Exception | .AdditionRef | .Plus | .Unknown) {
+                    fail make_unexpected_err(original, last_kind, span)
+                }
+                let new_prec: u8 = stack_op_prec(StackOp.Or)
+                while !op_stack.is_empty() {
+                    let top: OpAndSpan = op_stack[op_stack.len() - 1u64]
+                    if top.op is .Open || stack_op_prec(top.op) < new_prec {
+                        break
+                    }
+                    let popped: OpAndSpan = op_stack.pop() catch { NotFound {} => break }
+                    let bin_op: Operator = match popped.op {
+                        .And => Operator.And,
+                        .Or => Operator.Or,
+                        .Open => break,
+                    }
+                    expr_queue.push(ExprNode.Op { op: bin_op })
+                }
+                op_stack.push(OpAndSpan { op: StackOp.Or, span })
+                last_kind = LastKind.Or
+            }
+            .OpenParen => {
+                if !(last_kind is .None | .And | .Or | .OpenParen) {
+                    fail make_unexpected_err(original, last_kind, span)
+                }
+                op_stack.push(OpAndSpan { op: StackOp.Open, span })
+                last_kind = LastKind.OpenParen
+            }
+            .CloseParen => {
+                if !(last_kind is .Spdx | .LicenseRef | .Plus | .Exception | .AdditionRef | .CloseParen | .Unknown) {
+                    fail make_unexpected_err(original, last_kind, span)
+                }
+                let matched_open: bool = false
+                while !op_stack.is_empty() {
+                    let top: OpAndSpan = op_stack.pop() catch { NotFound {} => break }
+                    match top.op {
+                        .And => expr_queue.push(ExprNode.Op { op: Operator.And }),
+                        .Or => expr_queue.push(ExprNode.Op { op: Operator.Or }),
+                        .Open => {
+                            matched_open = true
+                            break
+                        }
+                    }
+                }
+                if !matched_open {
+                    fail ParseError.new(original.clone(), span, ParseErrorReason.UnopenedParens)
+                }
+                last_kind = LastKind.CloseParen
+            }
+            .Exception { id } => {
+                if !(last_kind is .With) {
+                    fail make_unexpected_err(original, last_kind, span)
+                }
+                if !mode.allow_deprecated && id.is_deprecated() {
+                    fail ParseError.new(original.clone(), span, ParseErrorReason.DeprecatedExceptionId)
+                }
+                let prev_node: ExprNode = expr_queue.pop() catch {
+                    NotFound {} => fail make_unexpected_err(original, last_kind, span)
+                }
+                match move prev_node {
+                    .Req { req: ereq } => {
+                        expr_queue.push(ExprNode.Req {
+                            req: ExpressionReq {
+                                req: LicenseReq {
+                                    license: ereq.req.license,
+                                    addition: .Some(AdditionItem.Spdx { id }),
+                                },
+                                span: Span.new(ereq.span.start, span.end),
+                            },
+                        })
+                    }
+                    .Op { .. } => fail make_unexpected_err(original, last_kind, span),
+                }
+                last_kind = LastKind.Exception
+            }
+            .AdditionRef { doc_ref, add_ref } => {
+                if !(last_kind is .With) {
+                    fail make_unexpected_err(original, last_kind, span)
+                }
+                let prev_node: ExprNode = expr_queue.pop() catch {
+                    NotFound {} => fail make_unexpected_err(original, last_kind, span)
+                }
+                match move prev_node {
+                    .Req { req: ereq } => {
+                        expr_queue.push(ExprNode.Req {
+                            req: ExpressionReq {
+                                req: LicenseReq {
+                                    license: ereq.req.license,
+                                    addition: .Some(AdditionItem.Other {
+                                        add_ref: AdditionRef { doc_ref, add_ref },
+                                    }),
+                                },
+                                span: Span.new(ereq.span.start, span.end),
+                            },
+                        })
+                    }
+                    .Op { .. } => fail make_unexpected_err(original, last_kind, span),
+                }
+                last_kind = LastKind.AdditionRef
+            }
+            .Unknown { text } => {
+                if last_kind is .None | .And | .Or | .OpenParen {
+                    expr_queue.push(ExprNode.Req {
+                        req: ExpressionReq {
+                            req: LicenseReq {
+                                license: LicenseItem.Other {
+                                    lic_ref: LicenseRef { doc_ref: .None, lic_ref: text },
+                                },
+                                addition: .None,
+                            },
+                            span,
+                        },
+                    })
+                    last_kind = LastKind.Unknown
+                } else if last_kind is .With {
+                    let prev_node: ExprNode = expr_queue.pop() catch {
+                        _ => fail make_unexpected_err(original, last_kind, span)
+                    }
+                    match move prev_node {
+                        .Req { req: ereq } => {
+                            expr_queue.push(ExprNode.Req {
+                                req: ExpressionReq {
+                                    req: LicenseReq {
+                                        license: ereq.req.license,
+                                        addition: .Some(AdditionItem.Other {
+                                            add_ref: AdditionRef { doc_ref: .None, add_ref: text },
+                                        }),
+                                    },
+                                    span: Span.new(ereq.span.start, span.end),
+                                },
+                            })
+                        }
+                        .Op { .. } => fail make_unexpected_err(original, last_kind, span),
+                    }
+                    last_kind = LastKind.Unknown
+                } else {
+                    fail make_unexpected_err(original, last_kind, span)
+                }
+            }
+        }
+    }
+
+    // Validate terminating token.
+    match last_kind {
+        .Spdx | .LicenseRef | .Exception | .AdditionRef | .CloseParen | .Plus | .Unknown => {}
+        .None => fail ParseError.new(original.clone(), Span.new(0u64, original.len()), ParseErrorReason.Empty),
+        _ => fail make_unexpected_err(original, last_kind, Span.new(original.len(), original.len())),
+    }
+
+    // Drain remaining operators, checking for unclosed parentheses.
+    while !op_stack.is_empty() {
+        let top: OpAndSpan = op_stack.pop() catch { NotFound {} => break }
+        match top.op {
+            .And => expr_queue.push(ExprNode.Op { op: Operator.And }),
+            .Or => expr_queue.push(ExprNode.Op { op: Operator.Or }),
+            .Open => fail ParseError.new(original.clone(), top.span, ParseErrorReason.UnclosedParens),
+        }
+    }
+
+    Expression {
+        expr: expr_queue,
+        original: original.clone(),
+    }
+}
+
+/// Append a canonical license identifier to `out`, adding `-only` for bare GNU identifiers.
+priv fn push_canonical_lic_id(mut out: str, id: LicenseId) {
+    let name: view str = LICENSE_NAMES[id.idx.to_u64()]
+    out.push(name)
+    if id.is_gnu() && !bytes_ends_with(name, "-only") && !bytes_ends_with(name, "-or-later") {
+        out.push("-only")
+    }
+}
+
+/// Canonicalize a lax/legacy SPDX expression string into strict SPDX form.
+///
+/// Transforms `/` -> ` OR `, lower-case operators -> uppercase, GNU `+` -> `-or-later`,
+/// bare GNU -> `-only`, and imprecise identifiers -> canonical SPDX short IDs.
+/// Returns `.None` if the input is already identical to its canonicalized string.
+pub fn Expression.canonicalize(original: str) -> Option<str> fails { ParseError } {
+    let out: str = std.text.with_capacity(original.len() + 16u64)
+    let lexer: Lexer = Lexer.new_mode(original, ParseMode.lax())
+    let pending: Option<LicenseId> = .None
+
+    while true {
+        let tok_opt: Option<LexerToken> = lexer.next()?
+        let lt: LexerToken = match move tok_opt {
+            .Some(t) => t,
+            .None => break,
+        }
+
+        if !(lt.token is .Plus) {
+            if pending is .Some(prev_id) {
+                push_canonical_lic_id(mut out, prev_id)
+                pending = .None
+            }
+        }
+
+        match move lt.token {
+            .Spdx { id } => {
+                pending = .Some(id)
+            }
+            .And => out.push(" AND "),
+            .Or => out.push(" OR "),
+            .With => out.push(" WITH "),
+            .Plus => {
+                let id: LicenseId = match pending {
+                    .Some(prev_id) => prev_id,
+                    .None => fail ParseError.new(
+                        original.clone(),
+                        lt.span,
+                        ParseErrorReason.Unexpected { expected: ["<license>"] },
+                    ),
+                }
+                pending = .None
+                if id.is_gnu() {
+                    let name: view str = LICENSE_NAMES[id.idx.to_u64()]
+                    let b: [u8] = name
+                    if bytes_ends_with(b, "-only") {
+                        out.push(name[0u64..b.len - 5u64])
+                        out.push("-or-later")
+                    } else if bytes_ends_with(b, "-or-later") {
+                        out.push(name)
+                    } else {
+                        out.push(name)
+                        out.push("-or-later")
+                    }
+                } else {
+                    out.push(LICENSE_NAMES[id.idx.to_u64()])
+                    out.push("+")
+                }
+            }
+            .OpenParen => out.push("("),
+            .CloseParen => out.push(")"),
+            .Exception { id } => out.push(EXCEPTION_NAMES[id.idx.to_u64()]),
+            .LicenseRef { doc_ref, lic_ref } => {
+                if doc_ref is .Some(dr) {
+                    out.push("DocumentRef-")
+                    out.push(dr)
+                    out.push(":")
+                }
+                out.push("LicenseRef-")
+                out.push(lic_ref)
+            }
+            .AdditionRef { doc_ref, add_ref } => {
+                if doc_ref is .Some(dr) {
+                    out.push("DocumentRef-")
+                    out.push(dr)
+                    out.push(":")
+                }
+                out.push("AdditionRef-")
+                out.push(add_ref)
+            }
+            .Unknown { text } => out.push(text),
+        }
+    }
+
+    if pending is .Some(prev_id) {
+        push_canonical_lic_id(mut out, prev_id)
+    }
+
+    if out == original {
+        .None
+    } else {
+        .Some(out)
+    }
+}

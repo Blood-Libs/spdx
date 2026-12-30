@@ -1,0 +1,95 @@
+/// Priority-preserving minimal license requirement solver for SPDX policy compliance.
+namespace spdx
+
+/// Check whether `target` already exists in `list`.
+priv fn contains_licensee(list: [Licensee], target: Licensee) -> bool {
+    for item in list {
+        if item == target {
+            return true
+        }
+    }
+    false
+}
+
+/// Check whether `lic` satisfies at least one leaf requirement in `e`.
+priv fn licensee_matches_any_req(e: Expression, lic: Licensee) -> bool {
+    for node in e.expr {
+        if node is .Req { req } {
+            if lic.satisfies(req.req) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Given an ordered slice of accepted `Licensee`s (in priority order, highest first), find the
+/// minimal subset of `LicenseReq`s that satisfies `e`.
+///
+/// Matches `EmbarkStudios/spdx` `Expression::minimized_requirements`:
+/// - Deduplicates `accepted` to only those licensees matching at least one requirement in `e`.
+/// - Fails with `MinimizeError.TooManyRequirements` if more than 64 unique matching licensees exist.
+/// - Fails with `MinimizeError.RequirementsUnmet` if `accepted` cannot satisfy `e`.
+pub fn Expression.minimized_requirements(
+    e: Expression,
+    accepted: [Licensee],
+) -> Vec<LicenseReq> fails { MinimizeError } {
+    let found_set: Vec<Licensee> = Vec.new<Licensee>()
+    for lic in accepted {
+        if !contains_licensee(found_set.view_of(), lic) && licensee_matches_any_req(e, lic) {
+            found_set.push(lic.clone())
+        }
+    }
+
+    let n: u64 = found_set.len()
+    if n > 64u64 {
+        fail MinimizeError.TooManyRequirements { count: n }
+    }
+
+    if !e.satisfies(found_set.view_of()) {
+        fail MinimizeError.RequirementsUnmet
+    }
+
+    if n == 0u64 {
+        return Vec.new<LicenseReq>()
+    }
+
+    let max_mask: u64 = if n == 64u64 {
+        std.u64.MAX
+    } else {
+        (1u64 << n) - 1u64
+    }
+
+    let mask: u64 = 1u64
+    while true {
+        let cur_mask: u64 = mask
+        let ok: bool = e.evaluate { req =>
+            for ind in 0u64..n {
+                if (cur_mask & (1u64 << ind)) != 0u64 && found_set[ind].satisfies(req) {
+                    return true
+                }
+            }
+            false
+        }
+        if ok {
+            let out: Vec<LicenseReq> = Vec.new<LicenseReq>()
+            for ind in 0u64..n {
+                if (cur_mask & (1u64 << ind)) != 0u64 {
+                    out.push(found_set[ind].clone().into_req())
+                }
+            }
+            return out
+        }
+        if mask == max_mask {
+            break
+        }
+        mask += 1u64
+    }
+
+    // Unreachable because `e.satisfies(found_set)` already succeeded above.
+    let fallback: Vec<LicenseReq> = Vec.with_capacity<LicenseReq>(n)
+    for lic in move found_set {
+        fallback.push(lic.into_req())
+    }
+    fallback
+}
