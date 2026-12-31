@@ -156,6 +156,27 @@ BLOOD_DB=/tmp/blood-spdx-db BLOOD_PKG_CACHE=/tmp/blood-spdx-pkg-cache blood test
 BLOOD_DB=/tmp/blood-spdx-db BLOOD_PKG_CACHE=/tmp/blood-spdx-pkg-cache blood lint
 ```
 
+<!-- blood-libs:benchmarks:start -->
+## Benchmarks (Blood `v0.0.26` / pkg `v0.1.0` vs Rust `1.101`)
+
+Measured on Linux x86_64 (AMD Ryzen 9 9950X3D, Ubuntu 24.04 Docker, Clang 18.1.3, LLD/`wasm-ld` 18.1.3, `rustc 1.101.0`, Node.js v22.24.0 V8, `wasm-opt` 108, `gzip -9 -n`) against upstream Rust crate using identical fixtures, identical FNV-1a 64-bit output checksums (`16268390871110557391`), ABBA interleaving, and `5×` liveness gates. Full harness and all 100 libraries: [`Blood-Libs/benchmarks`](https://github.com/Blood-Libs/benchmarks).
+
+**Workload:** 44-spdx Benchmark Workload (SPDX Expression Parse + Policy Evaluate + Requirement Minimization)
+
+| Metric | Blood `v0.0.26` (`0 unsafe`) | Rust `1.101` (`lto=fat`) | Comparison |
+|---|---:|---:|---|
+| **Native x86_64 speed** (median, 15 ABBA) | 0.130 ms/call | 0.169 ms/call | **Blood 1.29× faster** |
+| **Native Peak RSS** (`/usr/bin/time -v`) | 1688 KiB | 2272 KiB | -26% |
+| **Native ELF binary** (stripped release) | 219.0 KiB | 447.1 KiB | -51% |
+| **Release build time** (cold) | 1.5s | 2.4s | 1.6× faster Blood build |
+| **WASM32 speed** (Node V8, 0 host imports) | 0.287 ms/call | 0.217 ms/call | Rust 1.32× faster |
+| **WASM32 `speed` size** (raw / `gzip -9 -n`) | 90.5 KiB / **30.2 KiB** | 118.7 KiB / 43.1 KiB | -30% gzip |
+| **WASM32 `size + wasm-opt -Oz`** (raw / gz) | 67.7 KiB / **28.5 KiB** | 104.3 KiB / 40.0 KiB | -29% gzip |
+| **Native LLVM test suite** (`--engine native`) | `ok listed=0 picked=45 executed=45 passed=45 failed=0 skipped=0 refused=0` (0.77s) | — | 0 failed, 0 refused |
+
+> **Honest note:** **Blood is 1.29× faster natively** (`0.130 ms` vs `0.169 ms`) and Rust leads **1.32×** in WASM32 (-29% `Oz` gz), with `0 unsafe`, `caps: []`, -51% native ELF, and -26% Peak RSS.
+<!-- blood-libs:benchmarks:end -->
+
 ## License & Attribution
 
 Licensed under the **Apache License, Version 2.0** ([LICENSE](LICENSE)).
