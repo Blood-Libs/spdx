@@ -1,0 +1,29 @@
+# spdx (Blood-Libs)
+
+> Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) SPDX 2.3/3.0 license expression parser, AST, evaluator, OSI/FSF metadata, and license compatibility matcher
+
+- Version: v0.1.0
+- Package name: spdx
+- Install: `blood pkg add github:Blood-Libs/spdx@v0.1.0`
+- License: Apache-2.0
+- Purity: caps: [], 0 unsafe, freestanding wasm32-unknown-unknown
+- Category: Parsers & Compilers
+- Repository: https://github.com/Blood-Libs/spdx
+- Docs: https://blood-libs.github.io/spdx/
+- Benchmarks: https://blood-libs.github.io/benchmarks/
+
+## Benchmark Summary (vs Rust 1.101, Ryzen 9 9950X3D)
+- Native x86_64: Blood 0.130 ms vs Rust 0.169 ms (1.29x Rust/Blood)
+- WASM32: Blood 0.287 ms vs Rust 0.217 ms
+- Native ELF: Blood 219.0 KiB vs Rust 447.1 KiB (-51%)
+- Peak RSS: Blood 1688 KiB vs Rust 2272 KiB (-26%)
+
+## Modules (8 source files, 6579 LOC, 16 pub fn)
+- `error.blood` (196 LOC, 0 pub fn, 4 pub types)
+- `eval.blood` (192 LOC, 0 pub fn, 0 pub types)
+- `exceptions.blood` (316 LOC, 6 pub fn, 3 pub types)
+- `expression.blood` (630 LOC, 0 pub fn, 4 pub types)
+- `identifiers.blood` (2724 LOC, 10 pub fn, 10 pub types)
+- `lexer.blood` (433 LOC, 0 pub fn, 8 pub types)
+- `minimize.blood` (95 LOC, 0 pub fn, 0 pub types)
+- `types.blood` (695 LOC, 0 pub fn, 6 pub types)
